@@ -6,7 +6,7 @@ so these programs match the code that runs.
 
 | Program | Inputs | Yields | Input combinations checked |
 |---------|--------|--------|---------------------------:|
-| `frame_gate.scrawl` | magic state (0-2), length state (0-2), oversize (0/1), CRC ok (0/1), payload state (0-2) | admission verdict: 0 accept or an error code 1-8 | 108 |
+| `frame_gate.scrawl` | magic state (0-3, 3 = reserved FLX3 flag), length state (0-2), oversize (0/1), CRC ok (0/1), payload state (0-2), auth state (0 ok / 1 unsigned but required / 2 bad tag), context state (0 ok / 1 dictionary / 2 session mismatch) | admission verdict: 0 accept or an error code (1-8, 16-20) | 1,296 |
 | `message_router.scrawl` | message type byte (0-255) | route, reply expected, known type | 256 |
 | `compression_policy.scrawl` | needs binary, size class (0-2), repetition, transport compresses | codec (1 JSON / 2 FLUX), gzip (0/1) | 24 |
 
@@ -22,8 +22,9 @@ python3 scrawl/check_scrawl.py --rust rust/target/release/flux-rs
 
 For each program, the checker runs `rosetta check` (notes are not allowed) and compiles it to SYNAPSE bytes. It confirms that the
 committed `frames/<name>.syn` matches those bytes, then decompiles and recompiles it, and the bytes must be identical. Finally it runs all
-388 input combinations on the VM and compares the yields with Python and with `flux-rs policy-table`. On this release
-(2.0.0), all 388 agree. Use `--write-frames` after you edit a program.
+1,576 input combinations on the VM and compares the yields with Python and with `flux-rs policy-table`. On this release
+(2.1.0), all 1,576 agree. Use `--write-frames` after you edit a program.
 
-The compression policy is a heuristic. Its thresholds came from the 7 payloads in `benchmarks/results.json` and have
-not been validated on other data.
+The compression policy is a heuristic. Its thresholds came from the 7 payloads in `benchmarks/results.json`. On the
+held-out corpus in `benchmarks/corpus.py` (28 payloads, not used for tuning) it picked the smallest encoding 21 times
+(75%); see the main README.

@@ -1,20 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
 // FLUX: https://github.com/ZodiacDog/FLUX · contributor: Korg (AI assistant)
-//! FLUX wire format v2 encoder and decoder (reads v1). See `docs/WIRE_FORMAT.md`.
+//! FLUX wire format encoder and decoder: FLX2 frames, the FLX3 extension header (pre-shared
+//! dictionary, streaming session, HMAC-SHA256 signature), and FLX1 for reading. See
+//! `docs/WIRE_FORMAT.md`.
 //!
-//! `frame = magic(4) | message_type(1) | varint payload_length | payload | CRC-32 (4, LE)`
+//! `FLX2 = "FLX2" | type | varint len | payload | CRC-32 (4, LE)`
+//! `FLX3 = "FLX3" | type | flags | [dict id (4)] | [session id (4, LE) | varint seq] | varint len | payload | CRC-32 | [HMAC tag (32)]`
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::crc32::crc32;
+use crate::hmac::{constant_time_eq, hmac_sha256_parts, sha256};
 use crate::policy;
 
 /// Magic of frames written by FLUX 0.2 (CRC over the payload only). Decoded, never written.
 pub const MAGIC_V1: [u8; 4] = *b"FLX1";
 /// Magic of frames written by FLUX 2.x (CRC over header and payload).
 pub const MAGIC_V2: [u8; 4] = *b"FLX2";
+/// Magic of frames that use the extension header (flags byte).
+pub const MAGIC_V3: [u8; 4] = *b"FLX3";
+/// FLX3 flag: the frame was encoded against a pre-shared dictionary (4-byte id follows).
+pub const FLAG_DICTIONARY: u8 = 0x01;
+/// FLX3 flag: the frame belongs to a streaming session (session id + sequence follow).
+pub const FLAG_SESSION: u8 = 0x02;
+/// FLX3 flag: a 32-byte HMAC-SHA256 tag follows the CRC.
+pub const FLAG_SIGNED: u8 = 0x04;
+/// Every defined flag bit; the others are reserved.
+pub const FLAGS_KNOWN: u8 = FLAG_DICTIONARY | FLAG_SESSION | FLAG_SIGNED;
+/// Bytes of the dictionary fingerprint carried in FLX3 frames.
+pub const DICTIONARY_ID_SIZE: usize = 4;
+/// Bytes of the HMAC-SHA256 tag.
+pub const TAG_SIZE: usize = 32;
+/// Most strings a dictionary may hold.
+pub const MAX_DICTIONARY_STRINGS: usize = 65536;
 /// Default container nesting limit.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// Largest accepted `max_depth`.
@@ -55,10 +75,15 @@ pub enum ErrorCode {
     UnknownMessageType = 13,
     InvalidMessageType = 14,
     NotJsonCompatible = 15,
+    DictionaryMismatch = 16,
+    AuthRequired = 17,
+    AuthFailed = 18,
+    SessionMismatch = 19,
+    UnsupportedFeature = 20,
 }
 
 impl ErrorCode {
-    const ALL: [ErrorCode; 15] = [
+    const ALL: [ErrorCode; 20] = [
         ErrorCode::BadMagic,
         ErrorCode::UnsupportedVersion,
         ErrorCode::TooLarge,
@@ -74,9 +99,14 @@ impl ErrorCode {
         ErrorCode::UnknownMessageType,
         ErrorCode::InvalidMessageType,
         ErrorCode::NotJsonCompatible,
+        ErrorCode::DictionaryMismatch,
+        ErrorCode::AuthRequired,
+        ErrorCode::AuthFailed,
+        ErrorCode::SessionMismatch,
+        ErrorCode::UnsupportedFeature,
     ];
 
-    /// The code for a number 1-15.
+    /// The code for a number 1-20.
     pub fn from_u8(v: u8) -> Option<ErrorCode> {
         ErrorCode::ALL.get(usize::from(v).checked_sub(1)?).copied()
     }
@@ -99,6 +129,11 @@ impl ErrorCode {
             ErrorCode::UnknownMessageType => "UNKNOWN_MESSAGE_TYPE",
             ErrorCode::InvalidMessageType => "INVALID_MESSAGE_TYPE",
             ErrorCode::NotJsonCompatible => "NOT_JSON_COMPATIBLE",
+            ErrorCode::DictionaryMismatch => "DICTIONARY_MISMATCH",
+            ErrorCode::AuthRequired => "AUTH_REQUIRED",
+            ErrorCode::AuthFailed => "AUTH_FAILED",
+            ErrorCode::SessionMismatch => "SESSION_MISMATCH",
+            ErrorCode::UnsupportedFeature => "UNSUPPORTED_FEATURE",
         }
     }
 }
@@ -186,10 +221,87 @@ impl Limits {
 /// A decoded frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Envelope {
-    /// 1 for FLX1 frames, 2 for FLX2.
+    /// 1 for FLX1 frames, 2 for FLX2, 3 for FLX3.
     pub version: u8,
     pub message_type: u8,
+    /// FLX3 flag bits (0 for FLX1/FLX2).
+    pub flags: u8,
     pub payload: Value,
+}
+
+/// An ordered list of strings both sides agree on before any frame is sent. Entry i is
+/// string-table index i in every frame encoded with it; frames carry a 4-byte fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dictionary {
+    strings: Vec<String>,
+    index: HashMap<String, u64>,
+    id: [u8; DICTIONARY_ID_SIZE],
+}
+
+impl Dictionary {
+    /// Build a dictionary (strings must be unique; at most MAX_DICTIONARY_STRINGS).
+    pub fn new(strings: Vec<String>) -> Result<Dictionary, FluxError> {
+        if strings.len() > MAX_DICTIONARY_STRINGS {
+            return Err(FluxError::new(
+                ErrorCode::TooLarge,
+                format!("a dictionary holds at most {MAX_DICTIONARY_STRINGS} strings"),
+            ));
+        }
+        let mut canon = b"FLUXDICT".to_vec();
+        put_varint(&mut canon, strings.len() as u64);
+        let mut index = HashMap::with_capacity(strings.len());
+        for (i, s) in strings.iter().enumerate() {
+            if index.insert(s.clone(), i as u64).is_some() {
+                return Err(FluxError::new(ErrorCode::InvalidString, format!("duplicate dictionary string {s:?}")));
+            }
+            put_varint(&mut canon, s.len() as u64);
+            canon.extend_from_slice(s.as_bytes());
+        }
+        let digest = sha256(&canon);
+        let mut id = [0u8; DICTIONARY_ID_SIZE];
+        id.copy_from_slice(&digest[..DICTIONARY_ID_SIZE]);
+        Ok(Dictionary { strings, index, id })
+    }
+
+    /// The 4-byte fingerprint: SHA-256("FLUXDICT" | varint count | (varint len | UTF-8)*)[..4].
+    pub fn id(&self) -> [u8; DICTIONARY_ID_SIZE] {
+        self.id
+    }
+
+    pub fn strings(&self) -> &[String] {
+        &self.strings
+    }
+
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+
+    pub(crate) fn index(&self) -> &HashMap<String, u64> {
+        &self.index
+    }
+}
+
+/// Everything a frame can be encoded or decoded with beyond the value itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameOptions<'a> {
+    pub limits: Limits,
+    /// Pre-shared dictionary (encode: use it and set the flag; decode: frames that carry its id).
+    pub dictionary: Option<&'a Dictionary>,
+    /// HMAC-SHA256 key (encode: sign; decode: verify signed frames).
+    pub key: Option<&'a [u8]>,
+    /// Decode only: reject unsigned frames (AUTH_REQUIRED).
+    pub require_auth: bool,
+}
+
+fn check_key(key: Option<&[u8]>) -> Result<(), FluxError> {
+    match key {
+        Some([]) => Err(FluxError::new(ErrorCode::AuthFailed, "HMAC key must not be empty")),
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, mut n: u64) {
@@ -226,19 +338,33 @@ pub fn scan_varint(buf: &[u8], mut i: usize, end: usize) -> (u64, usize, u8) {
 
 struct Encoder<'a> {
     out: Vec<u8>,
+    /// Strings first defined in this payload, in order, with their table index.
     strings: HashMap<&'a str, u64>,
+    order: Vec<&'a str>,
+    base: Option<&'a HashMap<String, u64>>,
+    base_len: u64,
     max_depth: usize,
 }
 
 impl<'a> Encoder<'a> {
+    fn new(max_depth: usize, base: Option<&'a HashMap<String, u64>>) -> Encoder<'a> {
+        let base_len = base.map_or(0, |b| b.len() as u64);
+        Encoder { out: Vec::with_capacity(64), strings: HashMap::new(), order: Vec::new(), base, base_len, max_depth }
+    }
+
     fn string(&mut self, s: &'a str) {
-        if let Some(&index) = self.strings.get(s) {
+        let found = match self.strings.get(s) {
+            Some(&i) => Some(i),
+            None => self.base.and_then(|b| b.get(s).copied()),
+        };
+        if let Some(index) = found {
             self.out.push(tag::STRING_REF);
             put_varint(&mut self.out, index);
             return;
         }
-        let index = self.strings.len() as u64;
+        let index = self.base_len + self.strings.len() as u64;
         self.strings.insert(s, index);
+        self.order.push(s);
         self.out.push(tag::STRING);
         put_varint(&mut self.out, s.len() as u64);
         self.out.extend_from_slice(s.as_bytes());
@@ -304,10 +430,82 @@ impl<'a> Encoder<'a> {
 
 /// Encode only the payload; returns (payload, unique strings).
 pub fn encode_payload(value: &Value, max_depth: usize) -> Result<(Vec<u8>, usize), FluxError> {
-    let mut enc = Encoder { out: Vec::with_capacity(64), strings: HashMap::new(), max_depth };
+    let mut enc = Encoder::new(max_depth, None);
     enc.value(value, 0)?;
     let unique = enc.strings.len();
     Ok((enc.out, unique))
+}
+
+/// Encode a payload against a shared string table; returns (payload, newly defined strings).
+pub fn encode_payload_with_base(
+    value: &Value,
+    max_depth: usize,
+    base: Option<&HashMap<String, u64>>,
+) -> Result<(Vec<u8>, Vec<String>), FluxError> {
+    let mut enc = Encoder::new(max_depth, base);
+    enc.value(value, 0)?;
+    let new_strings = enc.order.iter().map(|s| (*s).to_owned()).collect();
+    Ok((enc.out, new_strings))
+}
+
+/// Wrap a payload: FLX2 when no extension is used, FLX3 otherwise (session = (id, sequence)).
+pub fn build_frame(
+    message_type: u8,
+    payload: &[u8],
+    max_payload: u64,
+    dictionary_id: Option<[u8; DICTIONARY_ID_SIZE]>,
+    session: Option<(u32, u64)>,
+    key: Option<&[u8]>,
+) -> Result<Vec<u8>, FluxError> {
+    check_key(key)?;
+    if payload.len() as u64 > max_payload {
+        return Err(FluxError::new(
+            ErrorCode::TooLarge,
+            format!("payload is {} bytes, above max_payload={}", payload.len(), max_payload),
+        ));
+    }
+    let flags = if dictionary_id.is_some() { FLAG_DICTIONARY } else { 0 }
+        | if session.is_some() { FLAG_SESSION } else { 0 }
+        | if key.is_some() { FLAG_SIGNED } else { 0 };
+    let mut frame = Vec::with_capacity(payload.len() + 64);
+    if flags == 0 {
+        frame.extend_from_slice(&MAGIC_V2);
+        frame.push(message_type);
+    } else {
+        frame.extend_from_slice(&MAGIC_V3);
+        frame.push(message_type);
+        frame.push(flags);
+        if let Some(id) = dictionary_id {
+            frame.extend_from_slice(&id);
+        }
+        if let Some((sid, seq)) = session {
+            frame.extend_from_slice(&sid.to_le_bytes());
+            put_varint(&mut frame, seq);
+        }
+    }
+    put_varint(&mut frame, payload.len() as u64);
+    frame.extend_from_slice(payload);
+    let crc = crc32(&frame);
+    frame.extend_from_slice(&crc.to_le_bytes());
+    if let Some(k) = key {
+        let tag = hmac_sha256_parts(k, &[&frame]);
+        frame.extend_from_slice(&tag);
+    }
+    Ok(frame)
+}
+
+/// Encode with a dictionary and/or HMAC key (FLX3 when either is set, else FLX2).
+pub fn encode_opts(value: &Value, message_type: u8, opts: &FrameOptions<'_>) -> Result<Vec<u8>, FluxError> {
+    opts.limits.check()?;
+    check_key(opts.key)?;
+    let mut enc = Encoder::new(opts.limits.max_depth, opts.dictionary.map(Dictionary::index));
+    enc.value(value, 0)?;
+    build_frame(message_type, &enc.out, opts.limits.max_payload, opts.dictionary.map(Dictionary::id), None, opts.key)
+}
+
+/// Encode an HMAC-SHA256 signed FLX3 frame (default limits, no dictionary).
+pub fn encode_signed(value: &Value, message_type: u8, key: &[u8]) -> Result<Vec<u8>, FluxError> {
+    encode_opts(value, message_type, &FrameOptions { key: Some(key), ..FrameOptions::default() })
 }
 
 /// Encode one value as a FLUX v2 frame with default limits.
@@ -319,20 +517,7 @@ pub fn encode(value: &Value, message_type: u8) -> Result<Vec<u8>, FluxError> {
 pub fn encode_with(value: &Value, message_type: u8, limits: &Limits) -> Result<Vec<u8>, FluxError> {
     limits.check()?;
     let (payload, _) = encode_payload(value, limits.max_depth)?;
-    if payload.len() as u64 > limits.max_payload {
-        return Err(FluxError::new(
-            ErrorCode::TooLarge,
-            format!("payload is {} bytes, above max_payload={}", payload.len(), limits.max_payload),
-        ));
-    }
-    let mut frame = Vec::with_capacity(payload.len() + 19);
-    frame.extend_from_slice(&MAGIC_V2);
-    frame.push(message_type);
-    put_varint(&mut frame, payload.len() as u64);
-    frame.extend_from_slice(&payload);
-    let crc = crc32(&frame);
-    frame.extend_from_slice(&crc.to_le_bytes());
-    Ok(frame)
+    build_frame(message_type, &payload, limits.max_payload, None, None, None)
 }
 
 struct Fault {
@@ -348,7 +533,9 @@ struct Reader<'b> {
     buf: &'b [u8],
     i: usize,
     end: usize,
+    /// Strings defined in this payload (table indices base.len()..).
     strings: Vec<String>,
+    base: &'b [String],
     max_depth: usize,
 }
 
@@ -396,9 +583,127 @@ impl Reader<'_> {
         let index = self.varint()?;
         usize::try_from(index)
             .ok()
-            .and_then(|i| self.strings.get(i))
+            .and_then(|i| match i.checked_sub(self.base.len()) {
+                None => self.base.get(i),
+                Some(local) => self.strings.get(local),
+            })
             .cloned()
             .ok_or_else(|| malformed(format!("string reference {index} is not in the string table")))
+    }
+
+    fn str_at(&self, index: usize) -> &str {
+        match index.checked_sub(self.base.len()) {
+            None => &self.base[index],
+            Some(local) => &self.strings[local],
+        }
+    }
+
+    /// Table index of the string at the cursor (tag already read): definition or reference.
+    fn string_index(&mut self, t: u8) -> Result<usize, Fault> {
+        if t == tag::STRING {
+            let n = self.varint()?;
+            let raw = self.take(n)?;
+            let s = std::str::from_utf8(raw).map_err(|_| malformed("invalid UTF-8 in string"))?.to_owned();
+            self.strings.push(s);
+            Ok(self.base.len() + self.strings.len() - 1)
+        } else {
+            let index = self.varint()?;
+            usize::try_from(index)
+                .ok()
+                .filter(|&i| i < self.base.len() + self.strings.len())
+                .ok_or_else(|| malformed(format!("string reference {index} is not in the string table")))
+        }
+    }
+
+    /// Decode straight to compact JSON (kind 3 fault = a value JSON cannot carry).
+    fn json_value(&mut self, depth: usize, out: &mut String) -> Result<(), Fault> {
+        use std::fmt::Write as _;
+        if self.i >= self.end {
+            return Err(malformed("truncated value"));
+        }
+        let t = self.buf[self.i];
+        self.i += 1;
+        match t {
+            tag::NULL => out.push_str("null"),
+            tag::FALSE => out.push_str("false"),
+            tag::TRUE => out.push_str("true"),
+            tag::INT => {
+                let z = self.varint()?;
+                let _ = write!(out, "{}", ((z >> 1) as i64) ^ -((z & 1) as i64));
+            }
+            tag::FLOAT => {
+                let raw = self.take(8)?;
+                let mut b = [0u8; 8];
+                b.copy_from_slice(raw);
+                let x = f64::from_le_bytes(b);
+                if !x.is_finite() {
+                    return Err(Fault { kind: 3, message: "JSON cannot carry NaN or Infinity".into() });
+                }
+                let _ = write!(out, "{x:?}");
+            }
+            tag::STRING | tag::STRING_REF => {
+                let index = self.string_index(t)?;
+                write_json_str(out, self.str_at(index));
+            }
+            tag::BYTES => return Err(Fault { kind: 3, message: "JSON cannot carry bytes".into() }),
+            tag::LIST => {
+                self.enter(depth)?;
+                let n = self.varint()?;
+                if n > (self.end - self.i) as u64 {
+                    return Err(malformed("list count exceeds the remaining payload"));
+                }
+                out.push('[');
+                for k in 0..n {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    self.json_value(depth + 1, out)?;
+                }
+                out.push(']');
+            }
+            tag::DICT => {
+                self.enter(depth)?;
+                let n = self.varint()?;
+                if n > ((self.end - self.i) / 2) as u64 {
+                    return Err(malformed("dict count exceeds the remaining payload"));
+                }
+                out.push('{');
+                let mut keys: Vec<usize> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for k in 0..n {
+                    if self.i >= self.end {
+                        return Err(malformed("truncated value"));
+                    }
+                    let kt = self.buf[self.i];
+                    self.i += 1;
+                    if kt != tag::STRING && kt != tag::STRING_REF {
+                        return Err(malformed("dict key is not a string"));
+                    }
+                    let index = self.string_index(kt)?;
+                    let key = self.str_at(index);
+                    let duplicate = if n <= 16 {
+                        keys.iter().any(|&j| self.str_at(j) == key)
+                    } else {
+                        !seen.insert(key.to_owned())
+                    };
+                    if duplicate {
+                        return Err(malformed(format!("duplicate dict key {key:?}")));
+                    }
+                    if n <= 16 {
+                        keys.push(index);
+                    }
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(out, self.str_at(index));
+                    out.push(':');
+                    self.json_value(depth + 1, out)?;
+                }
+                out.push('}');
+            }
+            other => return Err(malformed(format!("unknown type tag 0x{other:02x}"))),
+        }
+        Ok(())
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, Fault> {
@@ -484,20 +789,45 @@ pub struct Header {
     pub message_type: u8,
     pub payload_start: usize,
     pub payload_end: usize,
+    /// FLX3 flag bits (0 for FLX1/FLX2).
+    pub flags: u8,
+    pub dictionary_id: Option<[u8; DICTIONARY_ID_SIZE]>,
+    pub session_id: Option<u32>,
+    pub sequence: Option<u64>,
+}
+
+/// What a decoder requires of a frame beyond its structure.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Expect<'a> {
+    /// Key to verify signed frames with.
+    pub key: Option<&'a [u8]>,
+    /// Reject unsigned frames (AUTH_REQUIRED).
+    pub require_auth: bool,
+    /// Fingerprint of the decoder's dictionary, if it has one.
+    pub dictionary_id: Option<[u8; DICTIONARY_ID_SIZE]>,
+    /// (session id, next expected sequence) for a session decoder.
+    pub session: Option<(u32, u64)>,
 }
 
 fn verdict_error(verdict: u8, detail: Option<String>) -> FluxError {
     let code = ErrorCode::from_u8(verdict).unwrap_or(ErrorCode::Malformed);
-    let message = match (code, detail) {
-        (ErrorCode::Malformed | ErrorCode::DepthExceeded, Some(d)) => d,
-        (ErrorCode::BadMagic, _) => "not a FLUX frame (bad magic)".into(),
-        (ErrorCode::UnsupportedVersion, _) => "unsupported FLUX version".into(),
-        (ErrorCode::TooLarge, _) => "declared payload length exceeds max_payload".into(),
-        (ErrorCode::Truncated, _) => "truncated frame".into(),
-        (ErrorCode::TrailingBytes, _) => "trailing bytes after the CRC".into(),
-        (ErrorCode::CrcMismatch, _) => "CRC-32 mismatch".into(),
-        (ErrorCode::DepthExceeded, _) => "nesting deeper than max_depth".into(),
-        _ => "malformed payload".into(),
+    if let Some(d) = detail {
+        return FluxError::new(code, d);
+    }
+    let message = match code {
+        ErrorCode::BadMagic => "not a FLUX frame (bad magic)",
+        ErrorCode::UnsupportedVersion => "unsupported FLUX version",
+        ErrorCode::UnsupportedFeature => "frame sets reserved flag bits",
+        ErrorCode::TooLarge => "declared payload length exceeds max_payload",
+        ErrorCode::Truncated => "truncated frame",
+        ErrorCode::TrailingBytes => "trailing bytes after the CRC",
+        ErrorCode::AuthRequired => "frame is not signed but this decoder requires an HMAC-SHA256 signature",
+        ErrorCode::AuthFailed => "HMAC-SHA256 signature check failed",
+        ErrorCode::CrcMismatch => "CRC-32 mismatch",
+        ErrorCode::DictionaryMismatch => "frame needs a pre-shared dictionary this decoder does not have",
+        ErrorCode::SessionMismatch => "frame does not match this session's id or next sequence number",
+        ErrorCode::DepthExceeded => "nesting deeper than max_depth",
+        _ => "malformed payload",
     };
     FluxError::new(code, message)
 }
@@ -506,6 +836,9 @@ fn magic_state(buf: &[u8]) -> (u8, u8, u8) {
     let head = &buf[..buf.len().min(4)];
     if head == MAGIC_V2 {
         return (0, 0, 2);
+    }
+    if head == MAGIC_V3 {
+        return (0, 0, 3);
     }
     if head == MAGIC_V1 {
         return (0, 0, 1);
@@ -519,56 +852,211 @@ fn magic_state(buf: &[u8]) -> (u8, u8, u8) {
     (1, 0, 0)
 }
 
-/// Check magic, version, size, length and CRC through `policy::frame_verdict`.
-pub fn read_header(buf: &[u8], max_payload: u64) -> Result<Header, FluxError> {
-    let (magic, mut length_state, version) = magic_state(buf);
-    let (mut oversize, mut crc_ok, mut payload_state) = (0u8, 1u8, 0u8);
-    let (mut message_type, mut start, mut end) = (0u8, 0usize, 0usize);
-    let mut detail = None;
+/// Header fields and gate states gathered by scan_header (mirrors Python's _Scan).
+#[derive(Default)]
+struct Scan {
+    magic: u8,
+    length_state: u8,
+    oversize: u8,
+    payload_state: u8,
+    version: u8,
+    message_type: u8,
+    flags: u8,
+    start: usize,
+    end: usize,
+    complete: bool,
+    detail: Option<String>,
+    canon_issue: Option<&'static str>,
+    dictionary_id: Option<[u8; DICTIONARY_ID_SIZE]>,
+    session_id: Option<u32>,
+    sequence: Option<u64>,
+}
+
+/// Parse magic, flags, extension fields and length; stop at the first structural problem.
+fn scan_header(buf: &[u8], max_payload: u64) -> Scan {
+    let mut sc = Scan::default();
+    (sc.magic, sc.length_state, sc.version) = magic_state(buf);
     let n = buf.len();
-    if magic == 0 && length_state == 0 {
-        match buf.get(4) {
-            None => length_state = 1,
-            Some(&kind) => {
-                message_type = kind;
-                let (length, next, status) = scan_varint(buf, 5, n);
-                start = next;
-                if status == 1 {
-                    length_state = 1;
-                } else if status == 2 || length > max_payload {
-                    oversize = 1;
-                } else {
-                    let length = length as usize;
-                    end = start + length;
-                    match n.cmp(&(end + 4)) {
-                        std::cmp::Ordering::Less => length_state = 1,
-                        std::cmp::Ordering::Greater => length_state = 2,
-                        std::cmp::Ordering::Equal => {
-                            // n == end + 4, so both slices exist; .get keeps this panic-free.
-                            let covered = if version == 2 { buf.get(..end) } else { buf.get(start..end) };
-                            let stored = buf.get(end..).and_then(|t| <[u8; 4]>::try_from(t).ok());
-                            crc_ok = match (covered, stored) {
-                                (Some(c), Some(t)) => u8::from(crc32(c) == u32::from_le_bytes(t)),
-                                _ => 0,
-                            };
-                            if status == 3 {
-                                payload_state = 2;
-                                detail = Some("non-canonical payload length".to_string());
-                            } else if length == 0 {
-                                payload_state = 2;
-                                detail = Some("empty payload (a frame carries exactly one value)".to_string());
-                            }
-                        }
+    if sc.magic != 0 || sc.length_state != 0 {
+        return sc;
+    }
+    let Some(&kind) = buf.get(4) else {
+        sc.length_state = 1;
+        return sc;
+    };
+    sc.message_type = kind;
+    let mut i = 5usize;
+    if sc.version == 3 {
+        let Some(&flags) = buf.get(5) else {
+            sc.length_state = 1;
+            return sc;
+        };
+        sc.flags = flags;
+        i = 6;
+        if flags & !FLAGS_KNOWN != 0 {
+            sc.magic = 3;
+            return sc;
+        }
+        if flags == 0 {
+            sc.canon_issue = Some("FLX3 frame with no flags (such a frame is written as FLX2)");
+        }
+        if flags & FLAG_DICTIONARY != 0 {
+            let Some(raw) = buf.get(i..i + DICTIONARY_ID_SIZE) else {
+                sc.length_state = 1;
+                return sc;
+            };
+            let mut id = [0u8; DICTIONARY_ID_SIZE];
+            id.copy_from_slice(raw);
+            sc.dictionary_id = Some(id);
+            i += DICTIONARY_ID_SIZE;
+        }
+        if flags & FLAG_SESSION != 0 {
+            let Some(raw) = buf.get(i..i + 4) else {
+                sc.length_state = 1;
+                return sc;
+            };
+            sc.session_id = Some(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+            let (seq, next, status) = scan_varint(buf, i + 4, n);
+            match status {
+                1 => {
+                    sc.length_state = 1;
+                    return sc;
+                }
+                2 => {
+                    sc.payload_state = 2;
+                    sc.detail = Some("session sequence number longer than 64 bits".into());
+                    return sc;
+                }
+                3 if sc.canon_issue.is_none() => sc.canon_issue = Some("non-canonical session sequence number"),
+                _ => {}
+            }
+            sc.sequence = Some(seq);
+            i = next;
+        }
+    }
+    let (length, start, status) = scan_varint(buf, i, n);
+    if status == 1 {
+        sc.length_state = 1;
+        return sc;
+    }
+    if status == 2 || length > max_payload {
+        sc.oversize = 1;
+        return sc;
+    }
+    if status == 3 && sc.canon_issue.is_none() {
+        sc.canon_issue = Some("non-canonical payload length");
+    }
+    if length == 0 && sc.canon_issue.is_none() {
+        sc.canon_issue = Some("empty payload (a frame carries exactly one value)");
+    }
+    let tag_len = if sc.flags & FLAG_SIGNED != 0 { TAG_SIZE as u64 } else { 0 };
+    let total = (start as u64).saturating_add(length).saturating_add(4 + tag_len);
+    match (n as u64).cmp(&total) {
+        std::cmp::Ordering::Less => sc.length_state = 1,
+        std::cmp::Ordering::Greater => sc.length_state = 2,
+        std::cmp::Ordering::Equal => {
+            sc.start = start;
+            sc.end = start + length as usize;
+            sc.complete = true;
+        }
+    }
+    sc
+}
+
+/// 1 = dictionary mismatch, 2 = session mismatch (see policy::frame_verdict).
+fn context_state(sc: &Scan, expect: &Expect<'_>) -> (u8, Option<String>) {
+    let hex4 = |id: [u8; DICTIONARY_ID_SIZE]| crate::json::hex(&id);
+    if sc.flags & FLAG_DICTIONARY != 0 && sc.dictionary_id != expect.dictionary_id {
+        let have = expect.dictionary_id.map_or("none".to_string(), hex4);
+        let frame = sc.dictionary_id.map_or("?".to_string(), hex4);
+        return (1, Some(format!("frame uses dictionary {frame}, this decoder has {have}")));
+    }
+    if let Some((sid, seq)) = expect.session {
+        if let Some(id) = expect.dictionary_id {
+            if sc.flags & FLAG_DICTIONARY == 0 {
+                return (1, Some(format!("session uses dictionary {} but the frame carries none", hex4(id))));
+            }
+        }
+        if sc.flags & FLAG_SESSION == 0 {
+            return (2, Some("session decoder got a frame that is not part of a session".into()));
+        }
+        if sc.session_id != Some(sid) {
+            return (2, Some(format!("frame belongs to session {}, expected {sid}", sc.session_id.unwrap_or(0))));
+        }
+        if sc.sequence != Some(seq) {
+            return (2, Some(format!("frame has sequence number {}, expected {seq}", sc.sequence.unwrap_or(0))));
+        }
+    } else if sc.flags & FLAG_SESSION != 0 {
+        return (2, Some("frame belongs to a streaming session; decode it with a Session".into()));
+    }
+    (0, None)
+}
+
+/// Check magic, version, size, length and CRC through policy::frame_verdict.
+pub fn read_header(buf: &[u8], max_payload: u64) -> Result<Header, FluxError> {
+    read_header_with(buf, max_payload, &Expect::default())
+}
+
+/// Check magic, flags, size, length, signature, CRC and context through policy::frame_verdict.
+pub fn read_header_with(buf: &[u8], max_payload: u64, expect: &Expect<'_>) -> Result<Header, FluxError> {
+    let sc = scan_header(buf, max_payload);
+    let (mut crc_ok, mut auth, mut ctx) = (1u8, 0u8, 0u8);
+    let mut payload_state = sc.payload_state;
+    let mut detail = sc.detail.clone();
+    let mut auth_detail = None;
+    let mut ctx_detail = None;
+    if sc.complete {
+        let end = sc.end;
+        // scan_header proved buf.len() == end + 4 (+ 32 when signed); .get keeps this panic-free.
+        let signed_part = buf.get(..end + 4).unwrap_or(&[]);
+        let tag = buf.get(end + 4..).unwrap_or(&[]);
+        if sc.flags & FLAG_SIGNED != 0 {
+            match expect.key {
+                None => {
+                    auth = 2;
+                    auth_detail = Some("frame is signed but no key was given to verify it".to_string());
+                }
+                Some(k) => {
+                    if !constant_time_eq(&hmac_sha256_parts(k, &[signed_part]), tag) {
+                        auth = 2;
                     }
                 }
             }
+        } else if expect.require_auth {
+            auth = 1;
+        }
+        let covered = if sc.version >= 2 { buf.get(..end) } else { buf.get(sc.start..end) };
+        let stored = buf.get(end..end + 4).and_then(|t| <[u8; 4]>::try_from(t).ok());
+        crc_ok = match (covered, stored) {
+            (Some(c), Some(t)) => u8::from(crc32(c) == u32::from_le_bytes(t)),
+            _ => 0,
+        };
+        (ctx, ctx_detail) = context_state(&sc, expect);
+        if let Some(c) = sc.canon_issue {
+            payload_state = 2;
+            detail = Some(c.to_string());
         }
     }
-    let verdict = policy::frame_verdict(magic, length_state, oversize, crc_ok, payload_state);
+    let verdict = policy::frame_verdict(sc.magic, sc.length_state, sc.oversize, crc_ok, payload_state, auth, ctx);
     if verdict != 0 {
-        return Err(verdict_error(verdict, detail));
+        let d = match verdict {
+            8 => detail,
+            18 => auth_detail,
+            16 | 19 => ctx_detail,
+            _ => None,
+        };
+        return Err(verdict_error(verdict, d));
     }
-    Ok(Header { version, message_type, payload_start: start, payload_end: end })
+    Ok(Header {
+        version: sc.version,
+        message_type: sc.message_type,
+        payload_start: sc.start,
+        payload_end: sc.end,
+        flags: sc.flags,
+        dictionary_id: sc.dictionary_id,
+        session_id: sc.session_id,
+        sequence: sc.sequence,
+    })
 }
 
 /// Decode a frame with default limits.
@@ -583,19 +1071,123 @@ pub fn decode(buf: &[u8]) -> Result<Value, FluxError> {
 
 /// Decode a frame.
 pub fn decode_envelope_with(buf: &[u8], limits: &Limits) -> Result<Envelope, FluxError> {
+    decode_opts(buf, &FrameOptions { limits: *limits, ..FrameOptions::default() })
+}
+
+/// Decode with a dictionary and/or HMAC key.
+pub fn decode_opts(buf: &[u8], opts: &FrameOptions<'_>) -> Result<Envelope, FluxError> {
+    let expect = Expect {
+        key: opts.key,
+        require_auth: opts.require_auth,
+        dictionary_id: opts.dictionary.map(Dictionary::id),
+        session: None,
+    };
+    decode_frame(buf, &opts.limits, &expect, opts.dictionary, None).map(|(env, _)| env)
+}
+
+/// Decode a frame that must carry a valid HMAC-SHA256 tag for the key (default limits).
+pub fn decode_signed(buf: &[u8], key: &[u8]) -> Result<Envelope, FluxError> {
+    decode_opts(buf, &FrameOptions { key: Some(key), require_auth: true, ..FrameOptions::default() })
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut run = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'"' && b != b'\\' && b >= 0x20 {
+            continue;
+        }
+        out.push_str(&s[run..i]);
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{b:04x}");
+            }
+        }
+        run = i + 1;
+    }
+    out.push_str(&s[run..]);
+    out.push('"');
+}
+
+/// Decode a frame straight to compact JSON text -> (message type, JSON). Values JSON cannot
+/// carry (bytes, NaN, Infinity) fail with NOT_JSON_COMPATIBLE; all frame checks are the same
+/// as decode_opts.
+pub fn decode_to_json(buf: &[u8], opts: &FrameOptions<'_>) -> Result<(u8, String), FluxError> {
+    opts.limits.check()?;
+    check_key(opts.key)?;
+    let expect = Expect {
+        key: opts.key,
+        require_auth: opts.require_auth,
+        dictionary_id: opts.dictionary.map(Dictionary::id),
+        session: None,
+    };
+    let header = read_header_with(buf, opts.limits.max_payload, &expect)?;
+    if opts.limits.strict_types && header.message_type > 3 {
+        return Err(FluxError::new(
+            ErrorCode::UnknownMessageType,
+            format!("unknown message type {}", header.message_type),
+        ));
+    }
+    let base: &[String] = match opts.dictionary {
+        Some(d) if header.flags & FLAG_DICTIONARY != 0 => d.strings(),
+        _ => &[],
+    };
+    let mut reader = Reader {
+        buf,
+        i: header.payload_start,
+        end: header.payload_end,
+        strings: Vec::new(),
+        base,
+        max_depth: opts.limits.max_depth,
+    };
+    let mut out = String::with_capacity((header.payload_end - header.payload_start) * 2 + 8);
+    let parsed = reader.json_value(0, &mut out).and_then(|()| {
+        if reader.i != reader.end {
+            Err(malformed("unconsumed bytes after the value"))
+        } else {
+            Ok(())
+        }
+    });
+    match parsed {
+        Ok(()) => Ok((header.message_type, out)),
+        Err(f) if f.kind == 3 => Err(FluxError::new(ErrorCode::NotJsonCompatible, f.message)),
+        Err(f) => Err(verdict_error(policy::frame_verdict(0, 0, 0, 1, f.kind, 0, 0), Some(f.message))),
+    }
+}
+
+/// Shared decode path -> (envelope, strings newly defined in the payload).
+/// base None means: the dictionary's strings when the frame carries the dictionary flag.
+pub fn decode_frame(
+    buf: &[u8],
+    limits: &Limits,
+    expect: &Expect<'_>,
+    dictionary: Option<&Dictionary>,
+    base: Option<&[String]>,
+) -> Result<(Envelope, Vec<String>), FluxError> {
     limits.check()?;
-    let header = read_header(buf, limits.max_payload)?;
+    check_key(expect.key)?;
+    let header = read_header_with(buf, limits.max_payload, expect)?;
     if limits.strict_types && header.message_type > 3 {
         return Err(FluxError::new(
             ErrorCode::UnknownMessageType,
             format!("unknown message type {}", header.message_type),
         ));
     }
+    let base: &[String] = match (base, dictionary) {
+        (Some(b), _) => b,
+        (None, Some(d)) if header.flags & FLAG_DICTIONARY != 0 => d.strings(),
+        _ => &[],
+    };
     let mut reader = Reader {
         buf,
         i: header.payload_start,
         end: header.payload_end,
         strings: Vec::new(),
+        base,
         max_depth: limits.max_depth,
     };
     let parsed = reader.value(0).and_then(|v| {
@@ -606,8 +1198,11 @@ pub fn decode_envelope_with(buf: &[u8], limits: &Limits) -> Result<Envelope, Flu
         }
     });
     match parsed {
-        Ok(payload) => Ok(Envelope { version: header.version, message_type: header.message_type, payload }),
-        Err(fault) => Err(verdict_error(policy::frame_verdict(0, 0, 0, 1, fault.kind), Some(fault.message))),
+        Ok(payload) => Ok((
+            Envelope { version: header.version, message_type: header.message_type, flags: header.flags, payload },
+            reader.strings,
+        )),
+        Err(fault) => Err(verdict_error(policy::frame_verdict(0, 0, 0, 1, fault.kind, 0, 0), Some(fault.message))),
     }
 }
 
@@ -709,5 +1304,38 @@ mod tests {
         assert_eq!(encode_with(&v, 0, &small).unwrap_err().code, ErrorCode::TooLarge);
         let frame = encode(&v, 0).unwrap();
         assert_eq!(decode_envelope_with(&frame, &small).unwrap_err().code, ErrorCode::TooLarge);
+    }
+
+    #[test]
+    fn dictionary_signed_and_mismatch() {
+        let dict = Dictionary::new(vec!["agent_id".into(), "status".into(), "ready".into()]).unwrap();
+        let v = Value::Dict(vec![
+            ("agent_id".into(), Value::Str("a1".into())),
+            ("status".into(), Value::Str("ready".into())),
+        ]);
+        let with = FrameOptions { dictionary: Some(&dict), ..FrameOptions::default() };
+        let frame = encode_opts(&v, 1, &with).unwrap();
+        assert_eq!(&frame[..4], b"FLX3");
+        assert!(frame.len() < encode(&v, 1).unwrap().len());
+        assert_eq!(decode_opts(&frame, &with).unwrap().payload, v);
+        assert_eq!(decode(&frame).unwrap_err().code, ErrorCode::DictionaryMismatch);
+        let other = Dictionary::new(vec!["agent_id".into()]).unwrap();
+        let wrong = FrameOptions { dictionary: Some(&other), ..FrameOptions::default() };
+        assert_eq!(decode_opts(&frame, &wrong).unwrap_err().code, ErrorCode::DictionaryMismatch);
+        let signed = encode_signed(&v, 2, b"secret").unwrap();
+        assert_eq!(decode_signed(&signed, b"secret").unwrap().payload, v);
+        assert_eq!(decode_signed(&signed, b"Secret").unwrap_err().code, ErrorCode::AuthFailed);
+        assert_eq!(decode(&signed).unwrap_err().code, ErrorCode::AuthFailed);
+        assert_eq!(decode_signed(&encode(&v, 2).unwrap(), b"secret").unwrap_err().code, ErrorCode::AuthRequired);
+        for i in 0..signed.len() {
+            let mut t = signed.clone();
+            t[i] ^= 0x01;
+            assert!(decode_signed(&t, b"secret").is_err(), "tampered byte {i} accepted");
+        }
+        assert_eq!(encode_signed(&v, 2, b"").unwrap_err().code, ErrorCode::AuthFailed);
+        let mut reserved = frame.clone();
+        reserved[5] |= 0x80;
+        assert_eq!(decode_opts(&reserved, &with).unwrap_err().code, ErrorCode::UnsupportedFeature);
+        assert_eq!(Dictionary::new(vec!["a".into(), "a".into()]).unwrap_err().code, ErrorCode::InvalidString);
     }
 }

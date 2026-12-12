@@ -9,8 +9,9 @@
 # gzip from 128 bytes up unless the transport already compresses. FLUX
 # when JSON cannot carry the value, or for large (4096 B+), highly
 # repetitive payloads on an uncompressed transport; JSON otherwise.
-# Thresholds were chosen from benchmarks/results.json (7 payloads), not
-# validated on independent data. FluxClient.recommend() uses this policy.
+# Thresholds were chosen from benchmarks/results.json (7 payloads); on the held-out
+# corpus (benchmarks/corpus.py, 28 payloads) it picked the smallest encoding 21 times.
+# FluxClient.recommend() uses this policy.
 # This copy sets R1 = 0, R2 = 2, R3 = 1, R4 = 0; it yields [2, 1].
 #
 # Inputs are set by the host as compare-and-swap lines between

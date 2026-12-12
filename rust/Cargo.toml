@@ -1,17 +1,24 @@
 [package]
 name = "flux-protocol"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.70"
 description = "FLUX: compact binary encoding for JSON-like values (Rust, std only, byte-identical to the Python implementation)"
 license = "Apache-2.0"
 authors = ["Michael L. McKnight <ml.innovation.research.lab@gmail.com>"]
 repository = "https://github.com/ZodiacDog/FLUX"
-readme = "../README.md"
+homepage = "https://github.com/ZodiacDog/FLUX"
+documentation = "https://docs.rs/flux-protocol"
+readme = "README.md"
+keywords = ["serialization", "binary", "json", "hmac", "agents"]
+categories = ["encoding", "parser-implementations", "network-programming"]
+# tests/golden.rs reads ../vectors (repo only), so the published crate ships the self-contained fuzz tests
+include = ["src/**/*.rs", "tests/fuzz.rs", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE", "NOTICE"]
 
 [lib]
 name = "flux_protocol"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "flux-rs"

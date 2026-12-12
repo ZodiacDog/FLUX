@@ -1,19 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
 # FLUX: https://github.com/ZodiacDog/FLUX · contributor: Korg (AI assistant)
-"""The FLUX binary codec (wire format v2, reads v1). The byte layout is in docs/WIRE_FORMAT.md.
+"""The FLUX binary codec (wire format v2 + v3 extension header, reads v1). Layout: docs/WIRE_FORMAT.md.
 
-    frame = magic(4) | message_type(1) | varint payload_length | payload | CRC-32 (4, little-endian)
+    FLX2 frame = "FLX2" | message_type | varint payload_length | payload | CRC-32 (4, LE)
+    FLX3 frame = "FLX3" | message_type | flags | [dictionary id (4)] | [session id (4, LE) | varint seq]
+                 | varint payload_length | payload | CRC-32 (4, LE) | [HMAC-SHA256 tag (32)]
 
-v2 frames start with b"FLX2" and the CRC covers every byte before it (header and payload).
-v1 frames (b"FLX1", FLUX 0.2) are still decoded; their CRC covers only the payload.
+A frame that uses none of the extensions (pre-shared dictionary, streaming session, HMAC
+signature) is written as FLX2, byte-for-byte what FLUX 2.0 wrote. The CRC covers every byte
+before it; the HMAC tag covers every byte before it, CRC included. v1 frames (b"FLX1",
+FLUX 0.2) are still decoded; their CRC covers only the payload.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import struct
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NamedTuple
 
 from . import policy
@@ -21,7 +27,16 @@ from .types import ErrorCode, MessageType, TypeTag
 
 MAGIC_V1 = b"FLX1"
 MAGIC_V2 = b"FLX2"
+MAGIC_V3 = b"FLX3"
 MAGIC = MAGIC_V2
+FLAG_DICTIONARY = 0x01
+FLAG_SESSION = 0x02
+FLAG_SIGNED = 0x04
+FLAGS_KNOWN = FLAG_DICTIONARY | FLAG_SESSION | FLAG_SIGNED
+DICTIONARY_ID_SIZE = 4
+TAG_SIZE = 32
+MAX_DICTIONARY_STRINGS = 65536
+U32_MAX = (1 << 32) - 1
 INT_MIN = -(1 << 63)
 INT_MAX = (1 << 63) - 1
 U64_MAX = (1 << 64) - 1
@@ -41,6 +56,11 @@ _VERDICT_MESSAGES = {
     ErrorCode.CRC_MISMATCH: "CRC-32 mismatch",
     ErrorCode.DEPTH_EXCEEDED: "nesting deeper than max_depth",
     ErrorCode.MALFORMED: "malformed payload",
+    ErrorCode.DICTIONARY_MISMATCH: "frame needs a pre-shared dictionary this decoder does not have",
+    ErrorCode.AUTH_REQUIRED: "frame is not signed but this decoder requires an HMAC-SHA256 signature",
+    ErrorCode.AUTH_FAILED: "HMAC-SHA256 signature check failed",
+    ErrorCode.SESSION_MISMATCH: "frame does not match this session's id or next sequence number",
+    ErrorCode.UNSUPPORTED_FEATURE: "frame sets reserved flag bits",
 }
 
 
@@ -132,20 +152,27 @@ def scan_varint(buf: bytes, i: int, end: int) -> tuple[int, int, int]:
 # --------------------------------------------------------------------------------- encoding
 
 
-class _Encoder:
-    __slots__ = ("max_depth", "out", "refs", "strings")
+_NO_BASE: Mapping[str, int] = {}
 
-    def __init__(self, max_depth: int) -> None:
+
+class _Encoder:
+    __slots__ = ("base", "base_len", "max_depth", "out", "refs", "strings")
+
+    def __init__(self, max_depth: int, base: Mapping[str, int] | None = None) -> None:
         self.out = bytearray()
-        self.strings: dict[str, int] = {}
+        self.strings: dict[str, int] = {}  # strings first defined in this payload -> table index
         self.refs = 0
         self.max_depth = max_depth
+        self.base = _NO_BASE if base is None else base  # pre-shared table: dictionary / session
+        self.base_len = len(self.base)
 
     def value(self, value: Any, depth: int) -> None:
         _handler(value)(self, value, depth)
 
     def string(self, s: str) -> None:
         index = self.strings.get(s)
+        if index is None and self.base_len:
+            index = self.base.get(s)
         out = self.out
         if index is not None:
             out.append(TypeTag.STRING_REF)
@@ -157,7 +184,7 @@ class _Encoder:
         except UnicodeEncodeError as exc:
             raise FluxError(f"string is not valid Unicode (lone surrogate?): {exc.reason}",
                             ErrorCode.INVALID_STRING) from None
-        self.strings[str.__str__(s)] = len(self.strings)
+        self.strings[str.__str__(s)] = self.base_len + len(self.strings)
         out.append(TypeTag.STRING)
         _put_varint(out, len(raw))
         out += raw
@@ -250,41 +277,205 @@ class PayloadStats(NamedTuple):
     string_refs: int
 
 
-def encode_payload(value: Any, *, max_depth: int = DEFAULT_MAX_DEPTH) -> PayloadStats:
-    """Encode just the payload (no header or CRC) and report string-table statistics."""
-    enc = _Encoder(max_depth)
+# ----------------------------------------------------------------------- pre-shared dictionary
+
+
+class FluxDictionary:
+    """An ordered list of strings that both sides agree on before any frame is sent.
+
+    Entry i is string-table index i in every frame encoded with the dictionary, so a dictionary
+    string costs a 2-3 byte back-reference and never travels on the wire. Frames carry the first
+    4 bytes of a SHA-256 fingerprint of the list (FluxDictionary.id); a decoder with a different
+    or no dictionary rejects the frame with DICTIONARY_MISMATCH instead of misreading it.
+    """
+
+    __slots__ = ("_id", "_index", "_strings")
+
+    def __init__(self, strings: Iterable[str]) -> None:
+        items = tuple(strings)
+        if len(items) > MAX_DICTIONARY_STRINGS:
+            raise FluxError(f"a dictionary holds at most {MAX_DICTIONARY_STRINGS} strings", ErrorCode.TOO_LARGE)
+        canon = bytearray(b"FLUXDICT")
+        _put_varint(canon, len(items))
+        index: dict[str, int] = {}
+        for s in items:
+            if not isinstance(s, str):
+                raise FluxError(f"dictionary entries must be strings, got {type(s).__name__}",
+                                ErrorCode.INVALID_STRING)
+            try:
+                raw = s.encode("utf-8")
+            except UnicodeEncodeError:
+                raise FluxError("dictionary string is not valid Unicode (lone surrogate?)",
+                                ErrorCode.INVALID_STRING) from None
+            plain = str.__str__(s)
+            if plain in index:
+                raise FluxError(f"duplicate dictionary string {plain!r}", ErrorCode.INVALID_STRING)
+            index[plain] = len(index)
+            _put_varint(canon, len(raw))
+            canon += raw
+        self._strings = tuple(index)
+        self._index = index
+        self._id = hashlib.sha256(bytes(canon)).digest()[:DICTIONARY_ID_SIZE]
+
+    @property
+    def strings(self) -> tuple[str, ...]:
+        return self._strings
+
+    @property
+    def index(self) -> Mapping[str, int]:
+        """string -> table index (read-only view)."""
+        return _ReadOnly(self._index)
+
+    @property
+    def id(self) -> bytes:
+        """4-byte fingerprint: SHA-256("FLUXDICT" | varint count | (varint len | UTF-8)*)[:4]."""
+        return self._id
+
+    @property
+    def id_hex(self) -> str:
+        return self._id.hex()
+
+    def __len__(self) -> int:
+        return len(self._strings)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, FluxDictionary) and other._strings == self._strings
+
+    def __hash__(self) -> int:
+        return hash(self._id)
+
+    def __repr__(self) -> str:
+        return f"FluxDictionary({len(self._strings)} strings, id={self.id_hex})"
+
+
+class _ReadOnly(Mapping[str, int]):
+    __slots__ = ("_d",)
+
+    def __init__(self, d: dict[str, int]) -> None:
+        self._d = d
+
+    def __getitem__(self, key: str) -> int:
+        return self._d[key]
+
+    def __iter__(self) -> Any:
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._d.get(key, default)
+
+
+def _dictionary_index(dictionary: FluxDictionary | None) -> dict[str, int] | None:
+    if dictionary is None:
+        return None
+    if not isinstance(dictionary, FluxDictionary):
+        raise TypeError(f"dictionary must be a FluxDictionary, got {type(dictionary).__name__}")
+    return dictionary._index
+
+
+def check_key(key: Any) -> bytes:
+    """Validate an HMAC key: non-empty bytes-like (raises TypeError / FluxError(AUTH_FAILED))."""
+    if not isinstance(key, (bytes, bytearray, memoryview)):
+        raise TypeError(f"HMAC key must be bytes-like, got {type(key).__name__}")
+    raw = bytes(key)
+    if not raw:
+        raise FluxError("HMAC key must not be empty", ErrorCode.AUTH_FAILED)
+    return raw
+
+
+# --------------------------------------------------------------------------------- framing
+
+
+def _run_encoder(value: Any, max_depth: int, base: Mapping[str, int] | None) -> _Encoder:
+    enc = _Encoder(max_depth, base)
     try:
         enc.value(value, 0)
     except RecursionError:  # only reachable when the caller is already deep in the stack
         raise FluxError("Python recursion limit reached while encoding", ErrorCode.DEPTH_EXCEEDED) from None
+    return enc
+
+
+def encode_payload(value: Any, *, max_depth: int = DEFAULT_MAX_DEPTH,
+                   dictionary: FluxDictionary | None = None) -> PayloadStats:
+    """Encode just the payload (no header or CRC) and report string-table statistics."""
+    enc = _run_encoder(value, max_depth, _dictionary_index(dictionary))
     return PayloadStats(bytes(enc.out), len(enc.strings), enc.refs)
 
 
-def encode(value: Any, message_type: int = 0, *, max_depth: int = DEFAULT_MAX_DEPTH,
-           max_payload: int = DEFAULT_MAX_PAYLOAD) -> bytes:
-    """Encode one value as a FLUX v2 frame."""
-    check_limits(max_depth, max_payload)
-    kind = check_message_type(message_type)
-    payload = encode_payload(value, max_depth=max_depth).payload
+def build_frame(kind: int, payload: bytes, max_payload: int = DEFAULT_MAX_PAYLOAD, *,
+                dictionary_id: bytes | None = None, session: tuple[int, int] | None = None,
+                key: bytes | None = None) -> bytes:
+    """Wrap an encoded payload: FLX2 without extensions, FLX3 with dictionary/session/signature."""
     if len(payload) > max_payload:
         raise FluxError(f"payload is {len(payload)} bytes, above max_payload={max_payload}",
                         ErrorCode.TOO_LARGE)
-    body = MAGIC_V2 + bytes((kind,)) + write_varint(len(payload)) + payload
-    return body + _U32.pack(zlib.crc32(body))
+    flags = ((FLAG_DICTIONARY if dictionary_id is not None else 0)
+             | (FLAG_SESSION if session is not None else 0)
+             | (FLAG_SIGNED if key is not None else 0))
+    if not flags:
+        body = MAGIC_V2 + bytes((kind,)) + write_varint(len(payload)) + payload
+        return body + _U32.pack(zlib.crc32(body))
+    out = bytearray(MAGIC_V3)
+    out.append(kind)
+    out.append(flags)
+    if dictionary_id is not None:
+        out += dictionary_id
+    if session is not None:
+        out += _U32.pack(session[0])
+        _put_varint(out, session[1])
+    _put_varint(out, len(payload))
+    out += payload
+    out += _U32.pack(zlib.crc32(out))
+    if key is not None:
+        out += hmac.new(key, out, hashlib.sha256).digest()
+    return bytes(out)
+
+
+def encode(value: Any, message_type: int = 0, *, max_depth: int = DEFAULT_MAX_DEPTH,
+           max_payload: int = DEFAULT_MAX_PAYLOAD, dictionary: FluxDictionary | None = None,
+           key: bytes | None = None) -> bytes:
+    """Encode one value as a frame (FLX2; FLX3 when a dictionary or an HMAC key is given)."""
+    check_limits(max_depth, max_payload)
+    kind = check_message_type(message_type)
+    raw_key = None if key is None else check_key(key)
+    enc = _run_encoder(value, max_depth, _dictionary_index(dictionary))
+    return build_frame(kind, bytes(enc.out), max_payload,
+                       dictionary_id=None if dictionary is None else dictionary.id, key=raw_key)
+
+
+def encode_signed(value: Any, key: bytes, message_type: int = 0, *, max_depth: int = DEFAULT_MAX_DEPTH,
+                  max_payload: int = DEFAULT_MAX_PAYLOAD, dictionary: FluxDictionary | None = None) -> bytes:
+    """Encode one value as an FLX3 frame with a 32-byte HMAC-SHA256 tag over the whole frame."""
+    return encode(value, message_type, max_depth=max_depth, max_payload=max_payload,
+                  dictionary=dictionary, key=key)
+
+
+def encode_with_base(value: Any, kind: int, *, max_depth: int, max_payload: int, base: Mapping[str, int],
+                     dictionary_id: bytes | None, session: tuple[int, int] | None,
+                     key: bytes | None) -> tuple[bytes, list[str]]:
+    """Session helper: encode against a shared string table; also return the newly defined strings."""
+    enc = _run_encoder(value, max_depth, base)
+    frame = build_frame(kind, bytes(enc.out), max_payload, dictionary_id=dictionary_id, session=session, key=key)
+    return frame, list(enc.strings)
 
 
 # --------------------------------------------------------------------------------- decoding
 
 
 class _Reader:
-    __slots__ = ("buf", "end", "i", "max_depth", "strings")
+    __slots__ = ("base", "base_len", "buf", "end", "i", "max_depth", "strings")
 
-    def __init__(self, buf: bytes, start: int, end: int, max_depth: int) -> None:
+    def __init__(self, buf: bytes, start: int, end: int, max_depth: int,
+                 base: tuple[str, ...] | list[str] = ()) -> None:
         self.buf = buf
         self.i = start
         self.end = end
-        self.strings: list[str] = []
+        self.strings: list[str] = []  # strings defined in this payload
         self.max_depth = max_depth
+        self.base = base
+        self.base_len = len(base)
 
     def varint(self) -> int:
         i = self.i
@@ -336,9 +527,12 @@ class _Reader:
 
     def string_ref(self) -> str:
         index = self.varint()
-        if index >= len(self.strings):
+        if index < self.base_len:
+            return self.base[index]
+        local = index - self.base_len
+        if local >= len(self.strings):
             raise _Fault(2, f"string reference {index} is not in the string table")
-        return self.strings[index]
+        return self.strings[local]
 
 
 def _dec_null(r: _Reader, depth: int) -> Any:
@@ -420,6 +614,10 @@ class FrameHeader(NamedTuple):
     message_type: int
     payload_start: int
     payload_end: int
+    flags: int = 0
+    dictionary_id: bytes | None = None
+    session_id: int | None = None
+    sequence: int | None = None
 
 
 def _raise_verdict(verdict: int, detail: str | None = None) -> None:
@@ -432,6 +630,8 @@ def _magic_state(buf: bytes) -> tuple[int, int, int]:
     head = buf[:4]
     if head == MAGIC_V2:
         return 0, 0, 2
+    if head == MAGIC_V3:
+        return 0, 0, 3
     if head == MAGIC_V1:
         return 0, 0, 1
     if len(head) < 4 and (MAGIC_V2.startswith(head) or MAGIC_V1.startswith(head)):
@@ -441,44 +641,149 @@ def _magic_state(buf: bytes) -> tuple[int, int, int]:
     return 1, 0, 0
 
 
-def read_header(buf: bytes, max_payload: int = DEFAULT_MAX_PAYLOAD) -> FrameHeader:
-    """Check magic, version, length, size and CRC through policy.frame_verdict."""
-    magic_state, length_state, version = _magic_state(buf)
-    oversize, crc_ok, payload_state = 0, 1, 0
-    message_type = start = end = 0
-    detail: str | None = None
+class _Scan:
+    """Header fields and gate states gathered by _scan_header."""
+
+    __slots__ = ("canon_issue", "complete", "detail", "dictionary_id", "end", "flags", "length_state",
+                 "magic_state", "message_type", "oversize", "payload_state", "sequence", "session_id",
+                 "start", "version")
+
+    def __init__(self) -> None:
+        self.magic_state = self.length_state = self.oversize = self.payload_state = 0
+        self.version = self.message_type = self.flags = self.start = self.end = 0
+        self.complete = False
+        self.detail: str | None = None
+        self.canon_issue: str | None = None
+        self.dictionary_id: bytes | None = None
+        self.session_id: int | None = None
+        self.sequence: int | None = None
+
+
+def _scan_header(buf: bytes, max_payload: int) -> _Scan:
+    """Parse magic, flags, extension fields and length; stop at the first structural problem."""
+    sc = _Scan()
+    sc.magic_state, sc.length_state, sc.version = _magic_state(buf)
     n = len(buf)
-    if magic_state == 0 and length_state == 0:
-        if n < 5:
-            length_state = 1
-        else:
-            message_type = buf[4]
-            length, start, status = scan_varint(buf, 5, n)
+    if sc.magic_state or sc.length_state:
+        return sc
+    if n < 5:
+        sc.length_state = 1
+        return sc
+    sc.message_type = buf[4]
+    i = 5
+    if sc.version == 3:
+        if n < 6:
+            sc.length_state = 1
+            return sc
+        flags = sc.flags = buf[5]
+        i = 6
+        if flags & ~FLAGS_KNOWN & 0xFF:
+            sc.magic_state = 3
+            return sc
+        if flags == 0:
+            sc.canon_issue = "FLX3 frame with no flags (such a frame is written as FLX2)"
+        if flags & FLAG_DICTIONARY:
+            if n < i + DICTIONARY_ID_SIZE:
+                sc.length_state = 1
+                return sc
+            sc.dictionary_id = buf[i:i + DICTIONARY_ID_SIZE]
+            i += DICTIONARY_ID_SIZE
+        if flags & FLAG_SESSION:
+            if n < i + 4:
+                sc.length_state = 1
+                return sc
+            sc.session_id = _U32.unpack_from(buf, i)[0]
+            seq, i, status = scan_varint(buf, i + 4, n)
             if status == 1:
-                length_state = 1
-            elif status == 2 or length > max_payload:
-                oversize = 1
-            else:
-                end = start + length
-                total = end + 4
-                if n < total:
-                    length_state = 1
-                elif n > total:
-                    length_state = 2
-                else:
-                    covered = buf[:end] if version == 2 else buf[start:end]
-                    crc_ok = int(zlib.crc32(covered) == _U32.unpack_from(buf, end)[0])
-                    if status == 3:
-                        payload_state, detail = 2, "non-canonical payload length"
-                    elif length == 0:
-                        payload_state, detail = 2, "empty payload (a frame carries exactly one value)"
-    verdict = policy.frame_verdict(magic_state, length_state, oversize, crc_ok, payload_state)
+                sc.length_state = 1
+                return sc
+            if status == 2:
+                sc.payload_state, sc.detail = 2, "session sequence number longer than 64 bits"
+                return sc
+            if status == 3 and sc.canon_issue is None:
+                sc.canon_issue = "non-canonical session sequence number"
+            sc.sequence = seq
+    length, start, status = scan_varint(buf, i, n)
+    if status == 1:
+        sc.length_state = 1
+        return sc
+    if status == 2 or length > max_payload:
+        sc.oversize = 1
+        return sc
+    if status == 3 and sc.canon_issue is None:
+        sc.canon_issue = "non-canonical payload length"
+    if length == 0 and sc.canon_issue is None:
+        sc.canon_issue = "empty payload (a frame carries exactly one value)"
+    end = start + length
+    total = end + 4 + (TAG_SIZE if sc.flags & FLAG_SIGNED else 0)
+    if n < total:
+        sc.length_state = 1
+    elif n > total:
+        sc.length_state = 2
+    else:
+        sc.start, sc.end, sc.complete = start, end, True
+    return sc
+
+
+def _context_state(sc: _Scan, dictionary_id: bytes | None,
+                   session: tuple[int, int] | None) -> tuple[int, str | None]:
+    """1 = dictionary mismatch, 2 = session mismatch (see policy.frame_verdict)."""
+    if sc.flags & FLAG_DICTIONARY and sc.dictionary_id != dictionary_id:
+        have = dictionary_id.hex() if dictionary_id is not None else "none"
+        frame_id = sc.dictionary_id.hex() if sc.dictionary_id is not None else "?"
+        return 1, f"frame uses dictionary {frame_id}, this decoder has {have}"
+    if session is not None:
+        if dictionary_id is not None and not sc.flags & FLAG_DICTIONARY:
+            return 1, f"session uses dictionary {dictionary_id.hex()} but the frame carries none"
+        if not sc.flags & FLAG_SESSION:
+            return 2, "session decoder got a frame that is not part of a session"
+        if sc.session_id != session[0]:
+            return 2, f"frame belongs to session {sc.session_id}, expected {session[0]}"
+        if sc.sequence != session[1]:
+            return 2, f"frame has sequence number {sc.sequence}, expected {session[1]}"
+    elif sc.flags & FLAG_SESSION:
+        return 2, "frame belongs to a streaming session; decode it with FluxSession"
+    return 0, None
+
+
+def read_header(buf: bytes, max_payload: int = DEFAULT_MAX_PAYLOAD, *, key: bytes | None = None,
+                require_auth: bool = False, dictionary_id: bytes | None = None,
+                session: tuple[int, int] | None = None) -> FrameHeader:
+    """Check magic, flags, size, length, signature, CRC and context through policy.frame_verdict."""
+    sc = _scan_header(buf, max_payload)
+    crc_ok, auth_state, context_state = 1, 0, 0
+    payload_state, detail = sc.payload_state, sc.detail
+    auth_detail = context_detail = None
+    if sc.complete:
+        end = sc.end
+        if sc.flags & FLAG_SIGNED:
+            if key is None:
+                auth_state, auth_detail = 2, "frame is signed but no key was given to verify it"
+            elif not hmac.compare_digest(hmac.new(key, buf[:end + 4], hashlib.sha256).digest(), buf[end + 4:]):
+                auth_state = 2
+        elif require_auth:
+            auth_state = 1
+        covered = buf[:end] if sc.version >= 2 else buf[sc.start:end]
+        crc_ok = int(zlib.crc32(covered) == _U32.unpack_from(buf, end)[0])
+        context_state, context_detail = _context_state(sc, dictionary_id, session)
+        if sc.canon_issue is not None:
+            payload_state, detail = 2, sc.canon_issue
+    verdict = policy.frame_verdict(sc.magic_state, sc.length_state, sc.oversize, crc_ok, payload_state,
+                                   auth_state, context_state)
     if verdict:
-        _raise_verdict(verdict, detail if verdict == ErrorCode.MALFORMED else None)
-    return FrameHeader(version, message_type, start, end)
+        if verdict == ErrorCode.MALFORMED:
+            _raise_verdict(verdict, detail)
+        if verdict == ErrorCode.AUTH_FAILED:
+            _raise_verdict(verdict, auth_detail)
+        if verdict in (ErrorCode.DICTIONARY_MISMATCH, ErrorCode.SESSION_MISMATCH):
+            _raise_verdict(verdict, context_detail)
+        _raise_verdict(verdict)
+    return FrameHeader(sc.version, sc.message_type, sc.start, sc.end, sc.flags, sc.dictionary_id,
+                       sc.session_id, sc.sequence)
 
 
-def _as_bytes(data: Any) -> bytes:
+def as_bytes(data: Any) -> bytes:
+    """bytes / bytearray / memoryview -> bytes (TypeError otherwise)."""
     if isinstance(data, bytes):
         return data
     if isinstance(data, (bytearray, memoryview)):
@@ -486,18 +791,23 @@ def _as_bytes(data: Any) -> bytes:
     raise TypeError(f"FLUX frames are bytes-like, got {type(data).__name__}")
 
 
-def decode_envelope(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
-                    max_payload: int = DEFAULT_MAX_PAYLOAD, strict_types: bool = False) -> Envelope:
-    """Decode a frame -> Envelope(message_type, payload).
+def decode_frame(buf: bytes, *, max_depth: int, max_payload: int, strict_types: bool, key: bytes | None,
+                 require_auth: bool, dictionary: FluxDictionary | None,
+                 session: tuple[int, int] | None = None,
+                 base: tuple[str, ...] | list[str] | None = None) -> tuple[Envelope, FrameHeader, list[str]]:
+    """Shared decode path -> (envelope, header, strings newly defined in the payload).
 
-    With strict_types=True, a message type outside MessageType raises UNKNOWN_MESSAGE_TYPE.
+    base None means: the dictionary's strings when the frame carries the dictionary flag.
     """
-    check_limits(max_depth, max_payload)
-    buf = _as_bytes(data)
-    header = read_header(buf, max_payload)
+    _dictionary_index(dictionary)
+    header = read_header(buf, max_payload, key=key, require_auth=require_auth,
+                         dictionary_id=None if dictionary is None else dictionary.id, session=session)
     if strict_types and header.message_type not in _KNOWN_TYPES:
         raise FluxError(f"unknown message type {header.message_type}", ErrorCode.UNKNOWN_MESSAGE_TYPE)
-    reader = _Reader(buf, header.payload_start, header.payload_end, max_depth)
+    if base is None:
+        base = dictionary.strings if dictionary is not None and header.flags & FLAG_DICTIONARY else ()
+    reader = _Reader(buf, header.payload_start, header.payload_end, max_depth, base)
+    value: Any = None
     try:
         value = reader.value(0)
         if reader.i != reader.end:
@@ -508,10 +818,39 @@ def decode_envelope(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
     except RecursionError:  # only reachable when the caller is already deep in the stack
         _raise_verdict(ErrorCode.DEPTH_EXCEEDED, "Python recursion limit reached while decoding")
     kind: int = MessageType(header.message_type) if header.message_type in _KNOWN_TYPES else header.message_type
-    return Envelope(kind, value)
+    return Envelope(kind, value), header, reader.strings
 
 
-def decode(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
-           max_payload: int = DEFAULT_MAX_PAYLOAD) -> Any:
+def decode_envelope(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
+                    max_payload: int = DEFAULT_MAX_PAYLOAD, strict_types: bool = False,
+                    dictionary: FluxDictionary | None = None, key: bytes | None = None,
+                    require_auth: bool | None = None) -> Envelope:
+    """Decode a frame -> Envelope(message_type, payload).
+
+    strict_types=True rejects message types outside MessageType (UNKNOWN_MESSAGE_TYPE).
+    dictionary: needed for frames encoded with one (else DICTIONARY_MISMATCH).
+    key: verifies HMAC-SHA256 signed frames; with a key, unsigned frames are rejected
+    (AUTH_REQUIRED) unless require_auth=False.
+    """
+    check_limits(max_depth, max_payload)
+    raw_key = None if key is None else check_key(key)
+    need_auth = raw_key is not None if require_auth is None else bool(require_auth)
+    envelope, _, _ = decode_frame(as_bytes(data), max_depth=max_depth, max_payload=max_payload,
+                                  strict_types=strict_types, key=raw_key, require_auth=need_auth,
+                                  dictionary=dictionary)
+    return envelope
+
+
+def decode(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH, max_payload: int = DEFAULT_MAX_PAYLOAD,
+           dictionary: FluxDictionary | None = None, key: bytes | None = None) -> Any:
     """Decode a frame and return only the value (backwards compatible with FLUX 0.2)."""
-    return decode_envelope(data, max_depth=max_depth, max_payload=max_payload).payload
+    return decode_envelope(data, max_depth=max_depth, max_payload=max_payload, dictionary=dictionary,
+                           key=key).payload
+
+
+def decode_signed(data: bytes, key: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
+                  max_payload: int = DEFAULT_MAX_PAYLOAD, strict_types: bool = False,
+                  dictionary: FluxDictionary | None = None) -> Envelope:
+    """Decode a frame that must carry a valid HMAC-SHA256 tag for key."""
+    return decode_envelope(data, max_depth=max_depth, max_payload=max_payload, strict_types=strict_types,
+                           dictionary=dictionary, key=key, require_auth=True)

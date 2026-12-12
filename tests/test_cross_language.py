@@ -43,4 +43,4 @@ def test_scrawl_three_way():
     result = subprocess.run([sys.executable, os.path.join(ROOT, "scrawl", "check_scrawl.py"), "--rust", RUST],
                             capture_output=True, text=True, check=False, env=env)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "388 VM runs; ALL PASS" in result.stdout
+    assert "1576 VM runs; ALL PASS" in result.stdout

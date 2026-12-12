@@ -4,21 +4,50 @@
 //! The three FLUX decision policies, identical to `flux_protocol/policy.py` and to the SCRAWL
 //! programs in `scrawl/` (all input combinations checked by `scrawl/check_scrawl.py`).
 
-/// Admission verdict for one frame: 0 = accept, otherwise an `ErrorCode` value.
+/// Admission verdict for one frame: 0 = accept, otherwise an ErrorCode value.
 ///
-/// magic_state 0 ok / 1 not FLUX / 2 unknown version; length_state 0 exact / 1 truncated /
-/// 2 trailing; oversize 0/1; crc_ok 0/1; payload_state 0 ok / 1 too deep / 2 malformed.
-pub fn frame_verdict(magic_state: u8, length_state: u8, oversize: u8, crc_ok: u8, payload_state: u8) -> u8 {
-    match (magic_state, oversize, length_state, crc_ok, payload_state) {
-        (1, ..) => 1,
-        (m, ..) if m >= 2 => 2,
-        (_, o, ..) if o != 0 => 3,
-        (_, _, 1, ..) => 4,
-        (_, _, l, ..) if l >= 2 => 5,
-        (_, _, _, 0, _) => 6,
-        (.., 1) => 7,
-        (.., p) if p >= 2 => 8,
-        _ => 0,
+/// magic_state 0 ok / 1 not FLUX / 2 unknown version / 3 reserved FLX3 flags; length_state
+/// 0 exact / 1 truncated / 2 trailing; oversize 0/1; crc_ok 0/1; payload_state 0 ok / 1 too
+/// deep / 2 malformed; auth_state 0 ok / 1 signature required / 2 signature failed;
+/// context_state 0 ok / 1 dictionary mismatch / 2 session mismatch. Order: magic, size,
+/// length, signature, CRC, context, payload.
+pub fn frame_verdict(
+    magic_state: u8,
+    length_state: u8,
+    oversize: u8,
+    crc_ok: u8,
+    payload_state: u8,
+    auth_state: u8,
+    context_state: u8,
+) -> u8 {
+    if magic_state == 1 {
+        1
+    } else if magic_state == 2 {
+        2
+    } else if magic_state >= 3 {
+        20
+    } else if oversize != 0 {
+        3
+    } else if length_state == 1 {
+        4
+    } else if length_state >= 2 {
+        5
+    } else if auth_state == 1 {
+        17
+    } else if auth_state >= 2 {
+        18
+    } else if crc_ok == 0 {
+        6
+    } else if context_state == 1 {
+        16
+    } else if context_state >= 2 {
+        19
+    } else if payload_state == 1 {
+        7
+    } else if payload_state >= 2 {
+        8
+    } else {
+        0
     }
 }
 
@@ -55,12 +84,16 @@ fn row(out: &mut String, inputs: &[u8], yields: &[u8]) {
 /// Every input combination the SCRAWL checker runs, as JSON (`flux-rs policy-table`).
 pub fn policy_table_json() -> String {
     let mut out = String::from("{\"frame_gate\":[");
-    for m in 0..3u8 {
+    for m in 0..4u8 {
         for l in 0..3u8 {
             for o in 0..2u8 {
                 for c in 0..2u8 {
                     for p in 0..3u8 {
-                        row(&mut out, &[m, l, o, c, p], &[frame_verdict(m, l, o, c, p)]);
+                        for a in 0..3u8 {
+                            for x in 0..3u8 {
+                                row(&mut out, &[m, l, o, c, p, a, x], &[frame_verdict(m, l, o, c, p, a, x)]);
+                            }
+                        }
                     }
                 }
             }
@@ -92,15 +125,20 @@ mod tests {
 
     #[test]
     fn verdict_priority() {
-        assert_eq!(frame_verdict(0, 0, 0, 1, 0), 0);
-        assert_eq!(frame_verdict(1, 2, 1, 0, 2), 1);
-        assert_eq!(frame_verdict(2, 0, 0, 1, 0), 2);
-        assert_eq!(frame_verdict(0, 1, 1, 1, 0), 3);
-        assert_eq!(frame_verdict(0, 1, 0, 0, 0), 4);
-        assert_eq!(frame_verdict(0, 2, 0, 0, 0), 5);
-        assert_eq!(frame_verdict(0, 0, 0, 0, 1), 6);
-        assert_eq!(frame_verdict(0, 0, 0, 1, 1), 7);
-        assert_eq!(frame_verdict(0, 0, 0, 1, 2), 8);
+        assert_eq!(frame_verdict(0, 0, 0, 1, 0, 0, 0), 0);
+        assert_eq!(frame_verdict(1, 2, 1, 0, 2, 2, 2), 1);
+        assert_eq!(frame_verdict(2, 0, 0, 1, 0, 0, 0), 2);
+        assert_eq!(frame_verdict(3, 1, 1, 0, 0, 2, 0), 20);
+        assert_eq!(frame_verdict(0, 1, 1, 1, 0, 0, 0), 3);
+        assert_eq!(frame_verdict(0, 1, 0, 0, 0, 2, 0), 4);
+        assert_eq!(frame_verdict(0, 2, 0, 0, 0, 2, 0), 5);
+        assert_eq!(frame_verdict(0, 0, 0, 0, 2, 1, 2), 17);
+        assert_eq!(frame_verdict(0, 0, 0, 0, 2, 2, 2), 18);
+        assert_eq!(frame_verdict(0, 0, 0, 0, 1, 0, 1), 6);
+        assert_eq!(frame_verdict(0, 0, 0, 1, 2, 0, 1), 16);
+        assert_eq!(frame_verdict(0, 0, 0, 1, 2, 0, 2), 19);
+        assert_eq!(frame_verdict(0, 0, 0, 1, 1, 0, 0), 7);
+        assert_eq!(frame_verdict(0, 0, 0, 1, 2, 0, 0), 8);
     }
 
     #[test]
@@ -119,6 +157,6 @@ mod tests {
     #[test]
     fn table_is_complete() {
         let t = policy_table_json();
-        assert_eq!(t.matches("\"inputs\"").count(), 108 + 256 + 24);
+        assert_eq!(t.matches("\"inputs\"").count(), 1296 + 256 + 24);
     }
 }

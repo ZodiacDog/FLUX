@@ -10,7 +10,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from flux_protocol import FluxClient, FluxError, MessageType
+from flux_protocol import FluxClient, FluxDictionary, FluxError, FluxSession, MessageType, encode
 
 client = FluxClient()
 
@@ -51,3 +51,24 @@ for label, broken in (("type byte changed", bytes(bad)), ("cut short", frame[:-2
         client.decode(broken)
     except FluxError as exc:
         print(f"   {label:18} -> {exc.code.name}")
+
+print("5. dictionary, session and signature (FLX3 extensions)")
+shared = FluxDictionary(["agent_id", "status", "running", "step"])
+msg = {"agent_id": "planner_01", "status": "running", "step": 3}
+print(f"   plain {len(encode(msg))} B, with dictionary {len(encode(msg, dictionary=shared))} B")
+tx, rx = FluxSession(1, dictionary=shared), FluxSession(1, dictionary=shared)
+sizes = []
+for i in range(3):
+    frame_i = tx.encode({"agent_id": "planner_01", "status": "running", "note": "fetching page", "step": i})
+    assert rx.decode(frame_i)["step"] == i
+    sizes.append(len(frame_i))
+print(f"   session frames: {sizes} B (new strings are learned after the first frame)")
+signed = FluxClient(key=b"demo key", backend="python")
+tampered = bytearray(signed.encode(msg))
+tampered[12] ^= 1
+try:
+    signed.decode(bytes(tampered))
+except FluxError as exc:
+    print(f"   signed frame with one flipped bit -> {exc.code.name}")
+backend = FluxClient().backend
+print(f"   FluxClient() backend here: {backend} (rust = shared library found)")

@@ -14,6 +14,8 @@ must fail with exactly the listed error code.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import struct
@@ -25,7 +27,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 from flux_protocol import ErrorCode, FluxError, decode_envelope, encode  # noqa: E402
-from flux_protocol.codec import write_varint  # noqa: E402
+from flux_protocol.codec import Envelope, FluxDictionary, write_varint  # noqa: E402
+from flux_protocol.session import FluxSession  # noqa: E402
 from flux_protocol.tagged import to_tagged  # noqa: E402
 
 OUT = os.path.join(ROOT, "vectors", "golden.json")
@@ -38,6 +41,38 @@ def frame(payload: bytes, message_type: int = 0, version: int = 2, length: bytes
     body = head + payload
     crc = zlib.crc32(body if version == 2 else payload)
     return body + struct.pack("<I", crc)
+
+
+def frame3(payload: bytes, flags: int, ext: bytes = b"", message_type: int = 0, length: bytes | None = None,
+           key: bytes | None = None) -> bytes:
+    """Hand-built FLX3 frame with a correct CRC (and tag when key is given)."""
+    body = b"FLX3" + bytes([message_type, flags]) + ext
+    body += write_varint(len(payload)) if length is None else length
+    body += payload
+    body += struct.pack("<I", zlib.crc32(body))
+    if key is not None:
+        body += hmac.new(key, body, hashlib.sha256).digest()
+    return body
+
+
+def decode_kwargs(options: dict[str, Any]) -> dict[str, Any]:
+    """Vector options -> decode_envelope keyword arguments."""
+    kw: dict[str, Any] = {k: v for k, v in options.items() if k in ("max_depth", "max_payload", "strict_types",
+                                                                     "require_auth")}
+    if "dictionary" in options:
+        kw["dictionary"] = FluxDictionary(options["dictionary"])
+    if "key_hex" in options:
+        kw["key"] = bytes.fromhex(options["key_hex"])
+    return kw
+
+
+def vector_decode(blob: bytes, options: dict[str, Any]) -> Envelope:
+    """Decode a vector frame; options.session = {"session_id": n} decodes with a fresh FluxSession."""
+    kw = decode_kwargs(options)
+    if "session" in options:
+        sess = FluxSession(options["session"]["session_id"], dictionary=kw.get("dictionary"), key=kw.get("key"))
+        return sess.decode_envelope(blob)
+    return decode_envelope(blob, **kw)
 
 
 def nested(depth: int) -> object:
@@ -84,7 +119,7 @@ INVALID: list[tuple[str, bytes, dict[str, Any], ErrorCode]] = [
     ("empty input", b"", {}, ErrorCode.TRUNCATED),
     ("magic prefix only", b"FL", {}, ErrorCode.TRUNCATED),
     ("not FLUX", b"JSON{}", {}, ErrorCode.BAD_MAGIC),
-    ("unknown version FLX3", b"FLX3" + frame(b"\x00")[4:], {}, ErrorCode.UNSUPPORTED_VERSION),
+    ("unknown version FLX9", b"FLX9" + frame(b"\x00")[4:], {}, ErrorCode.UNSUPPORTED_VERSION),
     ("magic only", b"FLX2", {}, ErrorCode.TRUNCATED),
     ("no length", b"FLX2\x00", {}, ErrorCode.TRUNCATED),
     ("length varint cut off", b"FLX2\x00\x80", {}, ErrorCode.TRUNCATED),
@@ -125,6 +160,82 @@ INVALID: list[tuple[str, bytes, dict[str, Any], ErrorCode]] = [
     ("strict_types rejects type 200", frame(b"\x00", 200), {"strict_types": True}, ErrorCode.UNKNOWN_MESSAGE_TYPE),
 ]
 
+AGENT_DICT = ["agent_id", "status", "ready", "tool", "args", "query"]
+OTHER_DICT = ["agent_id", "status"]
+KEY = b"flux-test-key"
+_DICT_ID = FluxDictionary(AGENT_DICT).id
+_AGENT_MSG = {"agent_id": "a1", "status": "ready", "tool": "search", "args": {"query": "x"}}
+
+# (name, message_type, value, dictionary strings or None, key or None)
+EXTENDED: list[tuple[str, int, Any, list[str] | None, bytes | None]] = [
+    ("dictionary: agent message", 1, _AGENT_MSG, AGENT_DICT, None),
+    ("dictionary: values and new strings", 0, ["ready", "new", "new", "status", "fresh"], AGENT_DICT, None),
+    ("dictionary: empty dictionary", 0, "x", [], None),
+    ("dictionary: unicode entries", 3, {"日本": "é", "é": ["日本"]},
+     ["日本", "é"], None),
+    ("signed: small result", 2, {"ok": True}, None, KEY),
+    ("signed: bytes and floats", 0, [b"\x00\x01", 1.5, float("nan")], None, KEY),
+    ("signed: key longer than the SHA-256 block (hashed first)", 1, "call", None, bytes(range(100))),
+    ("signed + dictionary", 1, _AGENT_MSG, AGENT_DICT, KEY),
+]
+
+# (name, session_id, dictionary, key, max_learned, learn_max_len, [(type, value), ...])
+SESSIONS: list[tuple[str, int, list[str] | None, bytes | None, int, int, list[tuple[int, Any]]]] = [
+    ("session: repeated agent events", 7, None, None, 1024, 64,
+     [(3, {"agent": "planner-7", "status": "running", "step": i}) for i in range(4)]),
+    ("session: dictionary + signed", 0xDEADBEEF, AGENT_DICT, KEY, 1024, 64,
+     [(1, {"agent_id": "agent-42", "tool": "web_search", "args": {"query": f"q{i}"}}) for i in range(3)]),
+    ("session: tiny table resets and length filter", 1, None, None, 2, 4,
+     [(0, ["ab", "abcdef", f"x{i}", f"y{i % 2}"]) for i in range(6)]),
+]
+
+_SIGNED = encode({"ok": True}, 2, key=KEY)
+_DICT_FRAME = encode(_AGENT_MSG, 1, dictionary=FluxDictionary(AGENT_DICT))
+_SESSION_FRAMES = [FluxSession(7).encode("hello")]
+_s = FluxSession(7)
+_s.encode("first")
+_SESSION_SECOND = _s.encode("second")
+_DICT_OPT = {"dictionary": AGENT_DICT}
+_KEY_OPT = {"key_hex": KEY.hex()}
+
+INVALID += [
+    ("FLX3 reserved flag 0x08", frame3(b"\x00", 0x08), {}, ErrorCode.UNSUPPORTED_FEATURE),
+    ("FLX3 reserved flag 0x80 with dictionary flag", frame3(b"\x00", 0x81, _DICT_ID), _DICT_OPT,
+     ErrorCode.UNSUPPORTED_FEATURE),
+    ("FLX3 with no flags (must be written as FLX2)", frame3(b"\x00", 0x00), {}, ErrorCode.MALFORMED),
+    ("FLX3 cut after the type byte", b"FLX3\x00", {}, ErrorCode.TRUNCATED),
+    ("FLX3 dictionary id cut short", b"FLX3\x00\x01\xaa\xbb", {}, ErrorCode.TRUNCATED),
+    ("FLX3 session sequence cut off", b"FLX3\x00\x02\x07\x00\x00\x00\x80", {"session": {"session_id": 7}},
+     ErrorCode.TRUNCATED),
+    ("FLX3 session sequence 11 bytes", b"FLX3\x00\x02\x07\x00\x00\x00" + b"\xff" * 10 + b"\x01\x01\x00",
+     {"session": {"session_id": 7}}, ErrorCode.MALFORMED),
+    ("dictionary frame, decoder has no dictionary", _DICT_FRAME, {}, ErrorCode.DICTIONARY_MISMATCH),
+    ("dictionary frame, decoder has another dictionary", _DICT_FRAME, {"dictionary": OTHER_DICT},
+     ErrorCode.DICTIONARY_MISMATCH),
+    ("dictionary frame with a bad CRC (CRC is checked before context)",
+     _DICT_FRAME[:-1] + bytes([_DICT_FRAME[-1] ^ 1]), {}, ErrorCode.CRC_MISMATCH),
+    ("string ref past the dictionary", frame3(b"\x09\x06", 0x01, _DICT_ID), _DICT_OPT, ErrorCode.MALFORMED),
+    ("signed frame, no key", _SIGNED, {}, ErrorCode.AUTH_FAILED),
+    ("signed frame, wrong key", _SIGNED, {"key_hex": b"other".hex()}, ErrorCode.AUTH_FAILED),
+    ("signed frame, tag byte flipped", _SIGNED[:-1] + bytes([_SIGNED[-1] ^ 0x80]), _KEY_OPT, ErrorCode.AUTH_FAILED),
+    ("signed frame, payload byte flipped (signature before CRC)", _SIGNED[:8] + bytes([_SIGNED[8] ^ 1]) + _SIGNED[9:],
+     _KEY_OPT, ErrorCode.AUTH_FAILED),
+    ("signed frame, message type changed", _SIGNED[:4] + b"\x01" + _SIGNED[5:], _KEY_OPT, ErrorCode.AUTH_FAILED),
+    ("signed frame, last tag byte missing", _SIGNED[:-1], _KEY_OPT, ErrorCode.TRUNCATED),
+    ("signed flag cleared (tag becomes trailing bytes)", _SIGNED[:5] + bytes([_SIGNED[5] & ~0x04]) + _SIGNED[6:],
+     _KEY_OPT, ErrorCode.TRAILING_BYTES),
+    ("unsigned frame, decoder has a key", encode({"ok": True}, 2), _KEY_OPT, ErrorCode.AUTH_REQUIRED),
+    ("unsigned frame, require_auth without key", encode({"ok": True}, 2), {"require_auth": True},
+     ErrorCode.AUTH_REQUIRED),
+    ("session frame, plain decoder", _SESSION_FRAMES[0], {}, ErrorCode.SESSION_MISMATCH),
+    ("session frame, other session id", _SESSION_FRAMES[0], {"session": {"session_id": 8}},
+     ErrorCode.SESSION_MISMATCH),
+    ("session frame 1 before frame 0", _SESSION_SECOND, {"session": {"session_id": 7}}, ErrorCode.SESSION_MISMATCH),
+    ("plain frame, session decoder", encode("hello"), {"session": {"session_id": 7}}, ErrorCode.SESSION_MISMATCH),
+    ("session non-canonical sequence", frame3(b"\x00", 0x02, b"\x07\x00\x00\x00\x80\x00"),
+     {"session": {"session_id": 7}}, ErrorCode.MALFORMED),
+]
+
 ENCODE_ERRORS = [
     ("int 2**63", 0, 2**63, ErrorCode.INT_OUT_OF_RANGE),
     ("int -2**63 - 1", 0, -(2**63) - 1, ErrorCode.INT_OUT_OF_RANGE),
@@ -132,10 +243,6 @@ ENCODE_ERRORS = [
     ("depth 65", 0, nested(65), ErrorCode.DEPTH_EXCEEDED),
     ("message type 256", 256, None, ErrorCode.INVALID_MESSAGE_TYPE),
 ]
-
-
-def _decode_kwargs(options: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in options.items() if k in ("max_depth", "max_payload", "strict_types")}
 
 
 def build() -> dict:
@@ -147,13 +254,13 @@ def build() -> dict:
         valid.append({"name": name, "message_type": kind, "value": to_tagged(value), "hex": blob.hex()})
     decode_valid = []
     for name, blob, options in DECODE_VALID:
-        env = decode_envelope(blob, **_decode_kwargs(options))
+        env = vector_decode(blob, options)
         decode_valid.append({"name": name, "hex": blob.hex(), "options": options,
                              "message_type": int(env.message_type), "value": to_tagged(env.payload)})
     invalid = []
     for name, blob, options, code in INVALID:
         try:
-            decode_envelope(blob, **_decode_kwargs(options))
+            vector_decode(blob, options)
         except FluxError as exc:
             assert exc.code == code, (name, exc.code, code, str(exc))
         else:
@@ -170,8 +277,33 @@ def build() -> dict:
             raise AssertionError(f"{name}: encoded but should fail")
         encode_errors.append({"name": name, "message_type": kind, "value": to_tagged(value),
                               "error": int(code), "error_name": code.name})
+    extended = []
+    for name, kind, value, words, key in EXTENDED:
+        dictionary = None if words is None else FluxDictionary(words)
+        blob = encode(value, kind, dictionary=dictionary, key=key)
+        env = decode_envelope(blob, dictionary=dictionary, key=key)
+        assert to_tagged(env.payload) == to_tagged(value) and env.message_type == kind, name
+        row: dict[str, Any] = {"name": name, "message_type": kind, "value": to_tagged(value)}
+        row["dictionary"] = words
+        row["key_hex"] = None if key is None else key.hex()
+        row["hex"] = blob.hex()
+        extended.append(row)
+    sessions = []
+    for name, sid, words, key, max_learned, learn_max_len, messages in SESSIONS:
+        dictionary = None if words is None else FluxDictionary(words)
+        tx = FluxSession(sid, dictionary=dictionary, key=key, max_learned=max_learned, learn_max_len=learn_max_len)
+        rx = FluxSession(sid, dictionary=dictionary, key=key, max_learned=max_learned, learn_max_len=learn_max_len)
+        rows = []
+        for kind, value in messages:
+            blob = tx.encode(value, kind)
+            env = rx.decode_envelope(blob)
+            assert to_tagged(env.payload) == to_tagged(value), name
+            rows.append({"message_type": kind, "value": to_tagged(value), "hex": blob.hex()})
+        sessions.append({"name": name, "session_id": sid, "dictionary": words,
+                         "key_hex": None if key is None else key.hex(), "max_learned": max_learned,
+                         "learn_max_len": learn_max_len, "messages": rows})
     return {
-        "format": "FLUX wire format v2 (reads v1)",
+        "format": "FLUX wire format v2 + FLX3 extension header (reads v1)",
         "spec": "docs/WIRE_FORMAT.md",
         "generated_by": "scripts/gen_vectors.py",
         "tagged_form": "flux_protocol/tagged.py",
@@ -179,6 +311,8 @@ def build() -> dict:
         "decode_valid": decode_valid,
         "invalid": invalid,
         "encode_errors": encode_errors,
+        "extended": extended,
+        "sessions": sessions,
     }
 
 
@@ -212,7 +346,7 @@ def main(argv: list[str]) -> int:
     with open(OUT, "w", encoding="utf-8") as handle:
         handle.write(text)
     data = json.loads(text)
-    sections = ("valid", "decode_valid", "invalid", "encode_errors")
+    sections = ("valid", "decode_valid", "invalid", "encode_errors", "extended", "sessions")
     print(f"wrote {OUT}: " + ", ".join(f"{len(data[k])} {k}" for k in sections))
     return 0
 
