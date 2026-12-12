@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flux-protocol"
-version = "0.2.0"
-description = "Compact binary encoding for JSON-like values, with measured size comparisons versus JSON."
+version = "2.0.0"
+description = "FLUX: compact binary encoding for JSON-like values, with Python, Rust and SCRAWL implementations and measured comparisons."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [
@@ -13,9 +13,21 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = []
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: OS Independent",
+  "Topic :: Software Development :: Libraries",
+  "Typing :: Typed",
+]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "pytest-cov>=4.0", "ruff>=0.5", "mypy>=1.8"]
+bench = ["msgpack>=1.0", "cbor2>=5.0"]
+
+[project.scripts]
+flux-py = "flux_protocol.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/ZodiacDog/FLUX"
@@ -24,5 +36,21 @@ Repository = "https://github.com/ZodiacDog/FLUX"
 [tool.setuptools.packages.find]
 include = ["flux_protocol*"]
 
+[tool.setuptools.package-data]
+flux_protocol = ["py.typed"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "RUF", "EXE"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.10"
+strict_optional = true
+warn_unused_ignores = true

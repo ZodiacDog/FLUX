@@ -1,216 +1,517 @@
-"""
-Minimal binary codec for JSON-like values (dict, list, str, int, float,
-bool, None, bytes) with per-message string deduplication and a CRC-32
-trailer.
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
+# FLUX: https://github.com/ZodiacDog/FLUX · contributor: Korg (AI assistant)
+"""The FLUX binary codec (wire format v2, reads v1). The byte layout is in docs/WIRE_FORMAT.md.
 
-This is a compact encoding, not a network protocol and not a guarantee
-of any particular size reduction versus JSON. Measure with
-FluxClient.compare_sizes() on your own payloads.
+    frame = magic(4) | message_type(1) | varint payload_length | payload | CRC-32 (4, little-endian)
+
+v2 frames start with b"FLX2" and the CRC covers every byte before it (header and payload).
+v1 frames (b"FLX1", FLUX 0.2) are still decoded; their CRC covers only the payload.
 """
 
 from __future__ import annotations
 
 import struct
 import zlib
-from typing import Any, List
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
-from .types import TypeTag
+from . import policy
+from .types import ErrorCode, MessageType, TypeTag
 
-MAGIC = b"FLX1"
-MAX_CONTAINER = 1_000_000
+MAGIC_V1 = b"FLX1"
+MAGIC_V2 = b"FLX2"
+MAGIC = MAGIC_V2
+INT_MIN = -(1 << 63)
+INT_MAX = (1 << 63) - 1
+U64_MAX = (1 << 64) - 1
+DEFAULT_MAX_DEPTH = 64
+MAX_DEPTH_LIMIT = 512
+DEFAULT_MAX_PAYLOAD = 64 * 1024 * 1024
+_DOUBLE = struct.Struct("<d")
+_U32 = struct.Struct("<I")
+_KNOWN_TYPES = frozenset(int(m) for m in MessageType)
+
+_VERDICT_MESSAGES = {
+    ErrorCode.BAD_MAGIC: "not a FLUX frame (bad magic)",
+    ErrorCode.UNSUPPORTED_VERSION: "unsupported FLUX version",
+    ErrorCode.TOO_LARGE: "declared payload length exceeds max_payload",
+    ErrorCode.TRUNCATED: "truncated frame",
+    ErrorCode.TRAILING_BYTES: "trailing bytes after the CRC",
+    ErrorCode.CRC_MISMATCH: "CRC-32 mismatch",
+    ErrorCode.DEPTH_EXCEEDED: "nesting deeper than max_depth",
+    ErrorCode.MALFORMED: "malformed payload",
+}
 
 
 class FluxError(ValueError):
-    """Codec error."""
+    """Every encode/decode failure. `code` is an ErrorCode shared with the Rust implementation."""
+
+    def __init__(self, message: str, code: int = ErrorCode.MALFORMED) -> None:
+        super().__init__(message)
+        self.code = ErrorCode(code)
 
 
-def _write_varint(n: int) -> bytes:
-    if n < 0:
-        raise FluxError("varint must be non-negative")
-    out = bytearray()
-    while True:
-        byte = n & 0x7F
+class Envelope(NamedTuple):
+    """A decoded frame: the message type byte (a MessageType when known) and the value."""
+
+    message_type: int
+    payload: Any
+
+    @property
+    def type_name(self) -> str:
+        """MessageType name, or "UNKNOWN" for bytes 4-255."""
+        return MessageType(self.message_type).name if self.message_type in _KNOWN_TYPES else "UNKNOWN"
+
+
+class _Fault(Exception):
+    """Internal payload error: kind 1 = depth exceeded, 2 = malformed."""
+
+    def __init__(self, kind: int, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def check_limits(max_depth: int, max_payload: int) -> None:
+    """Validate the configurable limits (raises ValueError)."""
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or not 1 <= max_depth <= MAX_DEPTH_LIMIT:
+        raise ValueError(f"max_depth must be an int from 1 to {MAX_DEPTH_LIMIT}")
+    if isinstance(max_payload, bool) or not isinstance(max_payload, int) or not 0 <= max_payload <= U64_MAX:
+        raise ValueError("max_payload must be a non-negative int")
+
+
+def check_message_type(message_type: int) -> int:
+    """Return the message type as a plain int 0-255, or raise INVALID_MESSAGE_TYPE."""
+    if isinstance(message_type, bool) or not isinstance(message_type, int) or not 0 <= message_type <= 255:
+        raise FluxError(f"message_type must be an int from 0 to 255, got {message_type!r}",
+                        ErrorCode.INVALID_MESSAGE_TYPE)
+    return int(message_type)
+
+
+def _put_varint(out: bytearray, n: int) -> None:
+    while n >= 0x80:
+        out.append((n & 0x7F) | 0x80)
         n >>= 7
-        if n:
-            out.append(byte | 0x80)
-        else:
-            out.append(byte)
-            return bytes(out)
+    out.append(n)
 
 
-def _read_varint(data: bytes, i: int) -> tuple[int, int]:
-    shift = 0
+def write_varint(n: int) -> bytes:
+    """Unsigned LEB128 varint for 0 <= n < 2**64."""
+    if not 0 <= n <= U64_MAX:
+        raise FluxError("varint out of range", ErrorCode.INT_OUT_OF_RANGE)
+    out = bytearray()
+    _put_varint(out, n)
+    return bytes(out)
+
+
+def scan_varint(buf: bytes, i: int, end: int) -> tuple[int, int, int]:
+    """Read a varint at buf[i:end] -> (value, next index, status).
+
+    status 0 = ok, 1 = truncated, 2 = longer than 10 bytes or above 2**64 - 1,
+    3 = non-canonical (a needless trailing 0x00 continuation byte); the value is still valid.
+    """
     n = 0
-    while True:
-        if i >= len(data):
-            raise FluxError("truncated varint")
-        byte = data[i]
+    shift = 0
+    for count in range(10):
+        if i >= end:
+            return 0, i, 1
+        byte = buf[i]
         i += 1
         n |= (byte & 0x7F) << shift
-        if not (byte & 0x80):
-            return n, i
+        if byte < 0x80:
+            if n > U64_MAX:
+                return 0, i, 2
+            if byte == 0 and count > 0:
+                return n, i, 3
+            return n, i, 0
         shift += 7
-        if shift > 63:
-            raise FluxError("varint too long")
+    return 0, i, 2
 
 
-class Encoder:
-    def __init__(self) -> None:
-        self._strings: dict[str, int] = {}
-        self._out = bytearray()
+# --------------------------------------------------------------------------------- encoding
 
-    def encode_value(self, value: Any) -> None:
-        if value is None:
-            self._out.append(TypeTag.NULL)
-        elif value is False:
-            self._out.append(TypeTag.FALSE)
-        elif value is True:
-            self._out.append(TypeTag.TRUE)
-        elif isinstance(value, bool):  # pragma: no cover - bool is subclass of int
-            self._out.append(TypeTag.TRUE if value else TypeTag.FALSE)
-        elif isinstance(value, int) and not isinstance(value, bool):
-            self._out.append(TypeTag.INT)
-            zigzag = (value << 1) if value >= 0 else ((-value) << 1) - 1
-            self._out.extend(_write_varint(zigzag))
-        elif isinstance(value, float):
-            self._out.append(TypeTag.FLOAT)
-            self._out.extend(struct.pack("<d", value))
-        elif isinstance(value, str):
-            self._write_string(value)
-        elif isinstance(value, (bytes, bytearray)):
-            self._out.append(TypeTag.BYTES)
-            raw = bytes(value)
-            self._out.extend(_write_varint(len(raw)))
-            self._out.extend(raw)
-        elif isinstance(value, (list, tuple)):
-            if len(value) > MAX_CONTAINER:
-                raise FluxError("list too large")
-            self._out.append(TypeTag.LIST)
-            self._out.extend(_write_varint(len(value)))
-            for item in value:
-                self.encode_value(item)
-        elif isinstance(value, dict):
-            if len(value) > MAX_CONTAINER:
-                raise FluxError("dict too large")
-            self._out.append(TypeTag.DICT)
-            self._out.extend(_write_varint(len(value)))
-            for key, item in value.items():
-                if not isinstance(key, str):
-                    raise FluxError("dict keys must be strings")
-                self._write_string(key)
-                self.encode_value(item)
-        else:
-            raise FluxError(f"unsupported type: {type(value).__name__}")
 
-    def _write_string(self, s: str) -> None:
-        existing = self._strings.get(s)
-        if existing is not None:
-            self._out.append(TypeTag.STRING_REF)
-            self._out.extend(_write_varint(existing))
+class _Encoder:
+    __slots__ = ("max_depth", "out", "refs", "strings")
+
+    def __init__(self, max_depth: int) -> None:
+        self.out = bytearray()
+        self.strings: dict[str, int] = {}
+        self.refs = 0
+        self.max_depth = max_depth
+
+    def value(self, value: Any, depth: int) -> None:
+        _handler(value)(self, value, depth)
+
+    def string(self, s: str) -> None:
+        index = self.strings.get(s)
+        out = self.out
+        if index is not None:
+            out.append(TypeTag.STRING_REF)
+            _put_varint(out, index)
+            self.refs += 1
             return
-        idx = len(self._strings)
-        self._strings[s] = idx
-        raw = s.encode("utf-8")
-        self._out.append(TypeTag.STRING)
-        self._out.extend(_write_varint(len(raw)))
-        self._out.extend(raw)
+        try:
+            raw = s.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise FluxError(f"string is not valid Unicode (lone surrogate?): {exc.reason}",
+                            ErrorCode.INVALID_STRING) from None
+        self.strings[str.__str__(s)] = len(self.strings)
+        out.append(TypeTag.STRING)
+        _put_varint(out, len(raw))
+        out += raw
 
-    def finalize(self, message_type: int = 0) -> bytes:
-        if not (0 <= int(message_type) <= 255):
-            raise FluxError("message_type must fit in one byte")
-        payload = bytes(self._out)
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
-        return MAGIC + bytes([int(message_type)]) + _write_varint(len(payload)) + payload + struct.pack("<I", crc)
+    def enter(self, depth: int) -> None:
+        if depth >= self.max_depth:
+            raise FluxError(f"nesting deeper than max_depth={self.max_depth}", ErrorCode.DEPTH_EXCEEDED)
 
 
-class Decoder:
-    def __init__(self, blob: bytes) -> None:
-        self.data = blob
-        self.i = 0
-        self._strings: List[str] = []
+def _enc_none(enc: _Encoder, value: Any, depth: int) -> None:
+    enc.out.append(TypeTag.NULL)
 
-    def _need(self, n: int) -> bytes:
-        if self.i + n > len(self.data):
-            raise FluxError("truncated input")
-        sl = self.data[self.i : self.i + n]
-        self.i += n
-        return sl
 
-    def decode_message(self) -> Any:
-        if self.data[:4] != MAGIC:
-            raise FluxError("unrecognized FLUX magic")
-        self.i = 4
-        self.message_type = self._need(1)[0]
-        length, self.i = _read_varint(self.data, self.i)
-        payload = self._need(length)
-        crc_bytes = self._need(4)
-        (expected,) = struct.unpack("<I", crc_bytes)
-        actual = zlib.crc32(payload) & 0xFFFFFFFF
-        if actual != expected:
-            raise FluxError("CRC-32 mismatch")
-        if self.i != len(self.data):
-            raise FluxError("trailing bytes after message")
-        inner = Decoder(payload)
-        inner.i = 0
-        value = inner._decode_value()
-        if inner.i != len(payload):
-            raise FluxError("unconsumed payload bytes")
-        return value
+def _enc_bool(enc: _Encoder, value: Any, depth: int) -> None:
+    enc.out.append(TypeTag.TRUE if value else TypeTag.FALSE)
 
-    def _decode_value(self) -> Any:
-        tag = self._need(1)[0]
-        if tag == TypeTag.NULL:
-            return None
-        if tag == TypeTag.FALSE:
-            return False
-        if tag == TypeTag.TRUE:
-            return True
-        if tag == TypeTag.INT:
-            zigzag, self.i = _read_varint(self.data, self.i)
-            if zigzag & 1:
-                return -(zigzag // 2) - 1
-            return zigzag >> 1
-        if tag == TypeTag.FLOAT:
-            (value,) = struct.unpack("<d", self._need(8))
-            return value
-        if tag == TypeTag.STRING:
-            n, self.i = _read_varint(self.data, self.i)
-            raw = self._need(n)
+
+def _enc_int(enc: _Encoder, value: Any, depth: int) -> None:
+    if not INT_MIN <= value <= INT_MAX:
+        raise FluxError(f"integer {value} is outside the signed 64-bit range [-2**63, 2**63 - 1]",
+                        ErrorCode.INT_OUT_OF_RANGE)
+    value = int(value)
+    enc.out.append(TypeTag.INT)
+    _put_varint(enc.out, (value << 1) ^ (value >> 63))
+
+
+def _enc_float(enc: _Encoder, value: Any, depth: int) -> None:
+    enc.out.append(TypeTag.FLOAT)
+    enc.out += _DOUBLE.pack(value)
+
+
+def _enc_str(enc: _Encoder, value: Any, depth: int) -> None:
+    enc.string(value)
+
+
+def _enc_bytes(enc: _Encoder, value: Any, depth: int) -> None:
+    raw = bytes(value)
+    enc.out.append(TypeTag.BYTES)
+    _put_varint(enc.out, len(raw))
+    enc.out += raw
+
+
+def _enc_list(enc: _Encoder, value: Any, depth: int) -> None:
+    enc.enter(depth)
+    enc.out.append(TypeTag.LIST)
+    _put_varint(enc.out, len(value))
+    for item in value:  # one Python frame per nesting level (see MAX_DEPTH_LIMIT)
+        _handler(item)(enc, item, depth + 1)
+
+
+def _enc_dict(enc: _Encoder, value: Any, depth: int) -> None:
+    enc.enter(depth)
+    enc.out.append(TypeTag.DICT)
+    _put_varint(enc.out, len(value))
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise FluxError(f"dict keys must be strings, got {type(key).__name__}", ErrorCode.INVALID_KEY)
+        enc.string(key)
+        _handler(item)(enc, item, depth + 1)
+
+
+_Handler = Callable[[_Encoder, Any, int], None]
+_ENCODERS: dict[type, _Handler] = {
+    type(None): _enc_none, bool: _enc_bool, int: _enc_int, float: _enc_float, str: _enc_str,
+    bytes: _enc_bytes, bytearray: _enc_bytes, memoryview: _enc_bytes,
+    list: _enc_list, tuple: _enc_list, dict: _enc_dict,
+}
+_SUBCLASS_ORDER: tuple[tuple[type, _Handler], ...] = (
+    (bool, _enc_bool), (int, _enc_int), (float, _enc_float), (str, _enc_str),
+    (bytes, _enc_bytes), (bytearray, _enc_bytes), (list, _enc_list), (tuple, _enc_list),
+    (dict, _enc_dict),
+)
+
+
+def _handler(value: Any) -> _Handler:
+    handler = _ENCODERS.get(type(value))
+    return handler if handler is not None else _encoder_for_subclass(value)
+
+
+def _encoder_for_subclass(value: Any) -> _Handler:
+    for base, handler in _SUBCLASS_ORDER:
+        if isinstance(value, base):
+            return handler
+    raise FluxError(f"unsupported type: {type(value).__name__}", ErrorCode.UNSUPPORTED_TYPE)
+
+
+class PayloadStats(NamedTuple):
+    payload: bytes
+    unique_strings: int
+    string_refs: int
+
+
+def encode_payload(value: Any, *, max_depth: int = DEFAULT_MAX_DEPTH) -> PayloadStats:
+    """Encode just the payload (no header or CRC) and report string-table statistics."""
+    enc = _Encoder(max_depth)
+    try:
+        enc.value(value, 0)
+    except RecursionError:  # only reachable when the caller is already deep in the stack
+        raise FluxError("Python recursion limit reached while encoding", ErrorCode.DEPTH_EXCEEDED) from None
+    return PayloadStats(bytes(enc.out), len(enc.strings), enc.refs)
+
+
+def encode(value: Any, message_type: int = 0, *, max_depth: int = DEFAULT_MAX_DEPTH,
+           max_payload: int = DEFAULT_MAX_PAYLOAD) -> bytes:
+    """Encode one value as a FLUX v2 frame."""
+    check_limits(max_depth, max_payload)
+    kind = check_message_type(message_type)
+    payload = encode_payload(value, max_depth=max_depth).payload
+    if len(payload) > max_payload:
+        raise FluxError(f"payload is {len(payload)} bytes, above max_payload={max_payload}",
+                        ErrorCode.TOO_LARGE)
+    body = MAGIC_V2 + bytes((kind,)) + write_varint(len(payload)) + payload
+    return body + _U32.pack(zlib.crc32(body))
+
+
+# --------------------------------------------------------------------------------- decoding
+
+
+class _Reader:
+    __slots__ = ("buf", "end", "i", "max_depth", "strings")
+
+    def __init__(self, buf: bytes, start: int, end: int, max_depth: int) -> None:
+        self.buf = buf
+        self.i = start
+        self.end = end
+        self.strings: list[str] = []
+        self.max_depth = max_depth
+
+    def varint(self) -> int:
+        i = self.i
+        if i < self.end and self.buf[i] < 0x80:
+            self.i = i + 1
+            return self.buf[i]
+        n, self.i, status = scan_varint(self.buf, i, self.end)
+        if status == 1:
+            raise _Fault(2, "truncated varint")
+        if status == 2:
+            raise _Fault(2, "varint longer than 64 bits")
+        if status == 3:
+            raise _Fault(2, "non-canonical varint")
+        return n
+
+    def take(self, n: int) -> bytes:
+        i = self.i
+        if n > self.end - i:
+            raise _Fault(2, "length runs past the end of the payload")
+        self.i = i + n
+        return self.buf[i:i + n]
+
+    def handler(self) -> Callable[[_Reader, int], Any]:
+        """Read a type tag and return its decoder (returns before recursing: one frame per level)."""
+        i = self.i
+        if i >= self.end:
+            raise _Fault(2, "truncated value")
+        tag = self.buf[i]
+        self.i = i + 1
+        if tag >= len(_DECODERS):
+            raise _Fault(2, f"unknown type tag 0x{tag:02x}")
+        return _DECODERS[tag]
+
+    def value(self, depth: int) -> Any:
+        return self.handler()(self, depth)
+
+    def enter(self, depth: int) -> None:
+        if depth >= self.max_depth:
+            raise _Fault(1, f"nesting deeper than max_depth={self.max_depth}")
+
+    def new_string(self) -> str:
+        raw = self.take(self.varint())
+        try:
             s = raw.decode("utf-8")
-            self._strings.append(s)
-            return s
-        if tag == TypeTag.STRING_REF:
-            idx, self.i = _read_varint(self.data, self.i)
-            if idx >= len(self._strings):
-                raise FluxError("invalid string reference")
-            return self._strings[idx]
-        if tag == TypeTag.BYTES:
-            n, self.i = _read_varint(self.data, self.i)
-            return self._need(n)
-        if tag == TypeTag.LIST:
-            n, self.i = _read_varint(self.data, self.i)
-            if n > MAX_CONTAINER:
-                raise FluxError("list too large")
-            return [self._decode_value() for _ in range(n)]
-        if tag == TypeTag.DICT:
-            n, self.i = _read_varint(self.data, self.i)
-            if n > MAX_CONTAINER:
-                raise FluxError("dict too large")
-            out = {}
-            for _ in range(n):
-                key = self._decode_value()
-                if not isinstance(key, str):
-                    raise FluxError("dict key is not a string")
-                out[key] = self._decode_value()
-            return out
-        raise FluxError(f"unknown type tag: {tag}")
+        except UnicodeDecodeError:
+            raise _Fault(2, "invalid UTF-8 in string") from None
+        self.strings.append(s)
+        return s
+
+    def string_ref(self) -> str:
+        index = self.varint()
+        if index >= len(self.strings):
+            raise _Fault(2, f"string reference {index} is not in the string table")
+        return self.strings[index]
 
 
-def encode(value: Any, message_type: int = 0) -> bytes:
-    enc = Encoder()
-    enc.encode_value(value)
-    return enc.finalize(message_type)
+def _dec_null(r: _Reader, depth: int) -> Any:
+    return None
 
 
-def decode(blob: bytes) -> Any:
-    return Decoder(blob).decode_message()
+def _dec_false(r: _Reader, depth: int) -> Any:
+    return False
+
+
+def _dec_true(r: _Reader, depth: int) -> Any:
+    return True
+
+
+def _dec_int(r: _Reader, depth: int) -> Any:
+    z = r.varint()
+    return (z >> 1) ^ -(z & 1)
+
+
+def _dec_float(r: _Reader, depth: int) -> Any:
+    return _DOUBLE.unpack(r.take(8))[0]
+
+
+def _dec_string(r: _Reader, depth: int) -> Any:
+    return r.new_string()
+
+
+def _dec_bytes(r: _Reader, depth: int) -> Any:
+    return bytes(r.take(r.varint()))
+
+
+def _dec_list(r: _Reader, depth: int) -> Any:
+    r.enter(depth)
+    n = r.varint()
+    if n > r.end - r.i:
+        raise _Fault(2, "list count exceeds the remaining payload")
+    items = []
+    for _ in range(n):  # a plain loop: list comprehensions add a frame per level before Python 3.12
+        items.append(r.handler()(r, depth + 1))
+    return items
+
+
+def _dec_dict(r: _Reader, depth: int) -> Any:
+    r.enter(depth)
+    n = r.varint()
+    if n > (r.end - r.i) // 2:
+        raise _Fault(2, "dict count exceeds the remaining payload")
+    out: dict[str, Any] = {}
+    buf = r.buf
+    for _ in range(n):
+        if r.i >= r.end:
+            raise _Fault(2, "truncated value")
+        tag = buf[r.i]
+        r.i += 1
+        if tag == TypeTag.STRING:
+            key = r.new_string()
+        elif tag == TypeTag.STRING_REF:
+            key = r.string_ref()
+        else:
+            raise _Fault(2, "dict key is not a string")
+        if key in out:
+            raise _Fault(2, f"duplicate dict key {key!r}")
+        out[key] = r.handler()(r, depth + 1)
+    return out
+
+
+def _dec_string_ref(r: _Reader, depth: int) -> Any:
+    return r.string_ref()
+
+
+_DECODERS: tuple[Callable[[_Reader, int], Any], ...] = (
+    _dec_null, _dec_false, _dec_true, _dec_int, _dec_float, _dec_string, _dec_bytes,
+    _dec_list, _dec_dict, _dec_string_ref,
+)
+
+
+class FrameHeader(NamedTuple):
+    version: int
+    message_type: int
+    payload_start: int
+    payload_end: int
+
+
+def _raise_verdict(verdict: int, detail: str | None = None) -> None:
+    code = ErrorCode(verdict)
+    raise FluxError(detail or _VERDICT_MESSAGES[code], code)
+
+
+def _magic_state(buf: bytes) -> tuple[int, int, int]:
+    """-> (magic_state, length_state, version)."""
+    head = buf[:4]
+    if head == MAGIC_V2:
+        return 0, 0, 2
+    if head == MAGIC_V1:
+        return 0, 0, 1
+    if len(head) < 4 and (MAGIC_V2.startswith(head) or MAGIC_V1.startswith(head)):
+        return 0, 1, 0
+    if head[:3] == b"FLX":
+        return 2, 0, 0
+    return 1, 0, 0
+
+
+def read_header(buf: bytes, max_payload: int = DEFAULT_MAX_PAYLOAD) -> FrameHeader:
+    """Check magic, version, length, size and CRC through policy.frame_verdict."""
+    magic_state, length_state, version = _magic_state(buf)
+    oversize, crc_ok, payload_state = 0, 1, 0
+    message_type = start = end = 0
+    detail: str | None = None
+    n = len(buf)
+    if magic_state == 0 and length_state == 0:
+        if n < 5:
+            length_state = 1
+        else:
+            message_type = buf[4]
+            length, start, status = scan_varint(buf, 5, n)
+            if status == 1:
+                length_state = 1
+            elif status == 2 or length > max_payload:
+                oversize = 1
+            else:
+                end = start + length
+                total = end + 4
+                if n < total:
+                    length_state = 1
+                elif n > total:
+                    length_state = 2
+                else:
+                    covered = buf[:end] if version == 2 else buf[start:end]
+                    crc_ok = int(zlib.crc32(covered) == _U32.unpack_from(buf, end)[0])
+                    if status == 3:
+                        payload_state, detail = 2, "non-canonical payload length"
+                    elif length == 0:
+                        payload_state, detail = 2, "empty payload (a frame carries exactly one value)"
+    verdict = policy.frame_verdict(magic_state, length_state, oversize, crc_ok, payload_state)
+    if verdict:
+        _raise_verdict(verdict, detail if verdict == ErrorCode.MALFORMED else None)
+    return FrameHeader(version, message_type, start, end)
+
+
+def _as_bytes(data: Any) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, (bytearray, memoryview)):
+        return bytes(data)
+    raise TypeError(f"FLUX frames are bytes-like, got {type(data).__name__}")
+
+
+def decode_envelope(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
+                    max_payload: int = DEFAULT_MAX_PAYLOAD, strict_types: bool = False) -> Envelope:
+    """Decode a frame -> Envelope(message_type, payload).
+
+    With strict_types=True, a message type outside MessageType raises UNKNOWN_MESSAGE_TYPE.
+    """
+    check_limits(max_depth, max_payload)
+    buf = _as_bytes(data)
+    header = read_header(buf, max_payload)
+    if strict_types and header.message_type not in _KNOWN_TYPES:
+        raise FluxError(f"unknown message type {header.message_type}", ErrorCode.UNKNOWN_MESSAGE_TYPE)
+    reader = _Reader(buf, header.payload_start, header.payload_end, max_depth)
+    try:
+        value = reader.value(0)
+        if reader.i != reader.end:
+            raise _Fault(2, "unconsumed bytes after the value")
+    except _Fault as fault:
+        verdict = policy.frame_verdict(0, 0, 0, 1, fault.kind)
+        _raise_verdict(verdict, fault.message)
+    except RecursionError:  # only reachable when the caller is already deep in the stack
+        _raise_verdict(ErrorCode.DEPTH_EXCEEDED, "Python recursion limit reached while decoding")
+    kind: int = MessageType(header.message_type) if header.message_type in _KNOWN_TYPES else header.message_type
+    return Envelope(kind, value)
+
+
+def decode(data: bytes, *, max_depth: int = DEFAULT_MAX_DEPTH,
+           max_payload: int = DEFAULT_MAX_PAYLOAD) -> Any:
+    """Decode a frame and return only the value (backwards compatible with FLUX 0.2)."""
+    return decode_envelope(data, max_depth=max_depth, max_payload=max_payload).payload

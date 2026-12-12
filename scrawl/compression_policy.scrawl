@@ -1,0 +1,66 @@
+# ═══════════════════════════════════════════════════════════════
+# FLUX 2.0 · compression_policy.scrawl - codec and gzip choice · SCRAWL (ROSETTA v1.4.0)
+#
+# Inputs: R1 = needs binary (1 = JSON cannot carry it: bytes, NaN, Infinity)
+#         R2 = size class (0 under 128 B, 1 under 4096 B, 2 larger)
+#         R3 = repetition (1 = three quarters or more of string uses are repeats)
+#         R4 = transport already compresses (1 = e.g. HTTP gzip)
+# yields R10 = codec (1 JSON, 2 FLUX), then R11 = gzip (0/1).
+# gzip from 128 bytes up unless the transport already compresses. FLUX
+# when JSON cannot carry the value, or for large (4096 B+), highly
+# repetitive payloads on an uncompressed transport; JSON otherwise.
+# Thresholds were chosen from benchmarks/results.json (7 payloads), not
+# validated on independent data. FluxClient.recommend() uses this policy.
+# This copy sets R1 = 0, R2 = 2, R3 = 1, R4 = 0; it yields [2, 1].
+#
+# Inputs are set by the host as compare-and-swap lines between
+# '# @inputs-begin' and '# @inputs-end' (SCRAWL has no immediate
+# load). scrawl/check_scrawl.py renders that block for every input
+# combination, runs the program on the rosetta 1.4.0 VM and checks
+# the yields against flux_protocol/policy.py and the Rust binary
+# (rust/src/policy.rs, `flux-rs policy-table`).
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovation.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · Apache-2.0
+# https://github.com/ZodiacDog/FLUX
+# ═══════════════════════════════════════════════════════════════
+
+# @policy inputs=R1,R2,R3,R4 output=R10,R11
+
+# @inputs-begin
+R9 = state.compare_and_swap(R2, expected=0, new=2)
+R9 = state.compare_and_swap(R3, expected=0, new=1)
+# @inputs-end
+
+state.store(addr=21, R2)
+if R21: goto sized else: goto codec
+sized:
+if R4: goto codec else: goto gzip_on
+gzip_on:
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+
+codec:
+if R1: goto flux else: goto check_size
+check_size:
+state.store(addr=22, R2)
+if R22: goto size_step else: goto json
+size_step:
+loop R22: goto large
+if R30: goto json else: goto json
+large:
+if R4: goto json else: goto check_repeats
+check_repeats:
+if R3: goto flux else: goto json
+
+flux:
+R9 = state.compare_and_swap(R10, expected=0, new=2)
+yield R10
+yield R11
+halt
+
+json:
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+yield R10
+yield R11
+halt
