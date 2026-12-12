@@ -21,8 +21,10 @@ env:
 jobs:
   python:
     # Pure-stdlib package: ruff, mypy, tests (including seeded fuzz and Hypothesis properties) with
-    # a coverage floor, golden vectors up to date. The cross-language and native tests skip here;
-    # the parity and scrawl jobs run them with the Rust binary and shared library required.
+    # a coverage floor, golden vectors up to date. The Rust shared library is built here too, so the
+    # native-backend (ctypes) tests run and count toward coverage; without it native.py is mostly
+    # skipped and coverage falls to 88%, under the 90% floor. The cross-language tests still skip
+    # here; the parity and scrawl jobs run them with the Rust binary required.
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -43,8 +45,14 @@ jobs:
         run: ruff check .
       - name: mypy
         run: mypy flux_protocol scripts scrawl/check_scrawl.py examples/demo.py benchmarks tests
+      - name: Build the Rust shared library (native backend)
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml
       - name: pytest + coverage (floor 90%)
-        run: python -m pytest -q --cov=flux_protocol --cov-branch --cov-report=term-missing --cov-fail-under=90
+        env:
+          FLUX_NATIVE_LIB: ${{ github.workspace }}/rust/target/release/libflux_protocol.so
+        run: |
+          python -c "from flux_protocol import native; assert native.available(), 'cdylib did not load'"
+          python -m pytest -q --cov=flux_protocol --cov-branch --cov-report=term-missing --cov-fail-under=90
       - name: Golden vectors are current
         run: python scripts/gen_vectors.py --check
       - name: Demo and CLI smoke test
