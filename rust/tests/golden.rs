@@ -5,7 +5,10 @@
 //! independently by the Rust implementation.
 
 use flux_protocol::json::{self, Json};
-use flux_protocol::{decode_envelope_with, encode_with, ErrorCode, Limits};
+use flux_protocol::{
+    decode_envelope_with, decode_opts, encode_opts, encode_with, Dictionary, Envelope, ErrorCode, FluxError,
+    FrameOptions, Limits, Session, SessionConfig,
+};
 
 fn load() -> Vec<(String, Json)> {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../vectors/golden.json");
@@ -44,19 +47,68 @@ fn num(row: &Json, name: &str) -> u64 {
     }
 }
 
-fn limits(row: &Json) -> Limits {
-    let mut l = Limits::default();
+#[derive(Default)]
+struct Opts {
+    limits: Limits,
+    dictionary: Option<Dictionary>,
+    key: Option<Vec<u8>>,
+    require_auth: Option<bool>,
+    session: Option<u32>,
+}
+
+fn strings(j: &Json) -> Option<Vec<String>> {
+    match j {
+        Json::Arr(items) => Some(
+            items
+                .iter()
+                .map(|i| match i {
+                    Json::Str(s) => s.clone(),
+                    other => panic!("dictionary entry {other:?}"),
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn hex_opt(j: &Json) -> Option<Vec<u8>> {
+    match j {
+        Json::Str(s) => Some(json::unhex(s).expect("hex")),
+        _ => None,
+    }
+}
+
+fn options(row: &Json) -> Opts {
+    let mut o = Opts::default();
     if let Json::Obj(opts) = field(row, "options") {
         for (k, v) in opts {
             match (k.as_str(), v) {
-                ("max_depth", Json::Num(n)) => l.max_depth = n.parse().unwrap(),
-                ("max_payload", Json::Num(n)) => l.max_payload = n.parse().unwrap(),
-                ("strict_types", Json::Bool(b)) => l.strict_types = *b,
+                ("max_depth", Json::Num(n)) => o.limits.max_depth = n.parse().unwrap(),
+                ("max_payload", Json::Num(n)) => o.limits.max_payload = n.parse().unwrap(),
+                ("strict_types", Json::Bool(b)) => o.limits.strict_types = *b,
+                ("require_auth", Json::Bool(b)) => o.require_auth = Some(*b),
+                ("dictionary", d) => o.dictionary = Some(Dictionary::new(strings(d).unwrap()).unwrap()),
+                ("key_hex", k) => o.key = hex_opt(k),
+                ("session", s) => o.session = Some(num(s, "session_id") as u32),
                 other => panic!("unknown option {other:?}"),
             }
         }
     }
-    l
+    o
+}
+
+fn decode_vector(frame: &[u8], o: &Opts) -> Result<Envelope, FluxError> {
+    if let Some(sid) = o.session {
+        let mut s = Session::new(sid, o.dictionary.clone(), o.key.clone(), SessionConfig::default(), o.limits)?;
+        return s.decode(frame);
+    }
+    let fo = FrameOptions {
+        limits: o.limits,
+        dictionary: o.dictionary.as_ref(),
+        key: o.key.as_deref(),
+        require_auth: o.require_auth.unwrap_or(o.key.is_some()),
+    };
+    decode_opts(frame, &fo)
 }
 
 #[test]
@@ -84,7 +136,7 @@ fn decode_only_vectors() {
     for row in section(&root, "decode_valid") {
         let name = text(row, "name");
         let frame = json::unhex(&text(row, "hex")).unwrap();
-        let env = decode_envelope_with(&frame, &limits(row)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let env = decode_vector(&frame, &options(row)).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(u64::from(env.message_type), num(row, "message_type"), "{name}");
         assert_eq!(env.payload, json::from_tagged(field(row, "value")).unwrap(), "{name}");
     }
@@ -94,11 +146,11 @@ fn decode_only_vectors() {
 fn invalid_vectors_fail_with_the_same_code() {
     let root = load();
     let rows = section(&root, "invalid");
-    assert!(rows.len() >= 35);
+    assert!(rows.len() >= 60);
     for row in rows {
         let name = text(row, "name");
         let frame = json::unhex(&text(row, "hex")).unwrap();
-        let err = decode_envelope_with(&frame, &limits(row)).expect_err(&name);
+        let err = decode_vector(&frame, &options(row)).expect_err(&name);
         assert_eq!(err.code as u64, num(row, "error"), "{name}: got {err}");
         assert_eq!(err.code.name(), text(row, "error_name"), "{name}");
     }
@@ -119,5 +171,59 @@ fn encode_error_vectors() {
             },
         };
         assert_eq!(got as u64, want, "{name}");
+    }
+}
+
+#[test]
+fn extended_vectors_dictionary_and_signed() {
+    let root = load();
+    let rows = section(&root, "extended");
+    assert!(rows.len() >= 8);
+    for row in rows {
+        let name = text(row, "name");
+        let value = json::from_tagged(field(row, "value")).unwrap();
+        let kind = num(row, "message_type") as u8;
+        let dictionary = strings(field(row, "dictionary")).map(|w| Dictionary::new(w).unwrap());
+        let key = hex_opt(field(row, "key_hex"));
+        let opts = FrameOptions {
+            limits: Limits::default(),
+            dictionary: dictionary.as_ref(),
+            key: key.as_deref(),
+            require_auth: key.is_some(),
+        };
+        let expected = text(row, "hex");
+        let frame = encode_opts(&value, kind, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(json::hex(&frame), expected, "{name}: encoded bytes differ");
+        let env = decode_opts(&json::unhex(&expected).unwrap(), &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((env.message_type, env.version), (kind, 3), "{name}");
+        assert_eq!(env.payload, value, "{name}");
+    }
+}
+
+#[test]
+fn session_vectors_in_lockstep() {
+    let root = load();
+    let rows = section(&root, "sessions");
+    assert!(rows.len() >= 3);
+    for row in rows {
+        let name = text(row, "name");
+        let dictionary = strings(field(row, "dictionary")).map(|w| Dictionary::new(w).unwrap());
+        let key = hex_opt(field(row, "key_hex"));
+        let cfg = SessionConfig {
+            max_learned: num(row, "max_learned") as usize,
+            learn_max_len: num(row, "learn_max_len") as usize,
+        };
+        let sid = num(row, "session_id") as u32;
+        let mut tx = Session::new(sid, dictionary.clone(), key.clone(), cfg, Limits::default()).unwrap();
+        let mut rx = Session::new(sid, dictionary, key, cfg, Limits::default()).unwrap();
+        let Json::Arr(messages) = field(row, "messages") else { panic!("messages") };
+        for (i, m) in messages.iter().enumerate() {
+            let value = json::from_tagged(field(m, "value")).unwrap();
+            let kind = num(m, "message_type") as u8;
+            let frame = tx.encode(&value, kind).unwrap();
+            assert_eq!(json::hex(&frame), text(m, "hex"), "{name} message {i}");
+            let env = rx.decode(&frame).unwrap_or_else(|e| panic!("{name} message {i}: {e}"));
+            assert_eq!(env.payload, value, "{name} message {i}");
+        }
     }
 }

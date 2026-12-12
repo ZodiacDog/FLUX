@@ -35,8 +35,8 @@ from flux_protocol import policy  # noqa: E402
 
 PROGRAMS: dict[str, dict[str, Any]] = {
     "frame_gate.scrawl": {
-        "registers": ["R1", "R2", "R3", "R4", "R5"],
-        "domain": list(itertools.product(range(3), range(3), range(2), range(2), range(3))),
+        "registers": ["R1", "R2", "R3", "R4", "R5", "R6", "R7"],
+        "domain": list(itertools.product(range(4), range(3), range(2), range(2), range(3), range(3), range(3))),
         "expected": lambda i: [policy.frame_verdict(*i)],
         "sample": [0],
     },

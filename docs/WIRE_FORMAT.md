@@ -1,10 +1,12 @@
-# FLUX wire format, version 2
+# FLUX wire format, version 2 (with FLX3 extensions)
 
 This is the exact byte layout that the Python package (`flux_protocol/`) and the Rust crate
 (`rust/`) both implement. `vectors/golden.json` holds test vectors for every rule below. Both test
 suites check every vector, and `scripts/parity.py` fuzzes the two implementations against each other.
 
-All multi-byte fixed-width numbers are **little-endian**.
+All multi-byte fixed-width numbers are **little-endian**. Plain frames are `FLX2` (section 1). A frame that uses a
+pre-shared dictionary, a streaming session or an HMAC-SHA256 signature is an `FLX3` frame (section 8). Frames that use
+none of them are byte-for-byte the same as in 2.0.
 
 ## 1. Frame
 
@@ -22,7 +24,7 @@ end     4         CRC-32 (IEEE, as zlib.crc32) of every byte from offset 0 to th
 * The frame must end exactly after the CRC. Extra bytes after the CRC are `TRAILING_BYTES`.
 * **Version 1** frames (`"FLX1"`, written by FLUX 0.2) have the same layout, but their CRC covers **only the
   payload**, so in v1 a corrupted `message_type` byte goes undetected. Decoders accept v1 frames, and
-  encoders always write v2. Any other `"FLX"` + byte is `UNSUPPORTED_VERSION`. Anything else is
+  encoders write v2, or v3 when an extension is used (section 8). Any other `"FLX"` + byte is `UNSUPPORTED_VERSION`. Anything else is
   `BAD_MAGIC`. An input shorter than 4 bytes that is a prefix of a valid magic (including the empty input)
   is `TRUNCATED`.
 
@@ -99,18 +101,27 @@ duplicate dict keys (`INVALID_KEY`), other types (`UNSUPPORTED_TYPE`), and messa
 
 When a frame has more than one problem, both implementations report the **first** failing check in this order. The order is
 defined once in `frame_verdict` (`flux_protocol/policy.py`, `rust/src/policy.rs`,
-`scrawl/frame_gate.scrawl`, which agree on all 108 input combinations).
+`scrawl/frame_gate.scrawl`, which agree on all 1,296 input combinations).
 
 | Code | Name | Check |
 |---:|---|---|
 | 1 | BAD_MAGIC | not a FLUX frame |
 | 2 | UNSUPPORTED_VERSION | "FLX" + an unknown version byte |
+| 20 | UNSUPPORTED_FEATURE | `FLX3` with a reserved flag bit set |
 | 3 | TOO_LARGE | declared length above `max_payload` |
-| 4 | TRUNCATED | input ends before the CRC |
-| 5 | TRAILING_BYTES | bytes after the CRC |
+| 4 | TRUNCATED | input ends before the CRC (or before the signature) |
+| 5 | TRAILING_BYTES | bytes after the CRC (or after the signature) |
+| 17 | AUTH_REQUIRED | the decoder has a key (or `require_auth`) and the frame is not signed |
+| 18 | AUTH_FAILED | the HMAC-SHA256 tag does not match (also: signed frame but no key, or an empty key) |
 | 6 | CRC_MISMATCH | CRC-32 differs |
+| 16 | DICTIONARY_MISMATCH | the frame's dictionary id is not the decoder's dictionary (or it has none) |
+| 19 | SESSION_MISMATCH | session frame without a session, wrong session id or sequence, or a plain frame given to a session |
 | 7 | DEPTH_EXCEEDED | nesting deeper than `max_depth` (found while parsing) |
 | 8 | MALFORMED | anything else wrong inside the payload |
+
+The signature is checked **before** the CRC: on a signed frame, any change is an `AUTH_FAILED`, so an attacker learns
+nothing from which check failed. Context (dictionary, session) is checked after the CRC, so random corruption reports
+`CRC_MISMATCH`, not a misleading mismatch.
 
 Other codes: 9 UNSUPPORTED_TYPE, 10 INT_OUT_OF_RANGE, 11 INVALID_STRING, 12 INVALID_KEY,
 13 UNKNOWN_MESSAGE_TYPE, 14 INVALID_MESSAGE_TYPE, 15 NOT_JSON_COMPATIBLE (from `compare_sizes`).
@@ -144,6 +155,73 @@ df 04 66 25   CRC-32 of the 13 bytes before it = 0x256604df
 
 ## 7. Not in the format
 
-FLUX does no compression, encryption, authentication, or streaming. The CRC-32 catches accidental corruption, but it is
-**not** a security check, because anyone who changes a frame can recompute it. Use TLS or a MAC if you need integrity against
-an attacker. Dicts are ordered key lists. Because duplicates are rejected on both sides, decoding into a hash map is safe.
+FLUX does no compression and no encryption. The CRC-32 catches accidental corruption, but it is **not** a security check,
+because anyone who changes a frame can recompute it. For integrity against an attacker, sign frames (section 8.3) or use
+TLS. A signature proves who wrote a frame and that it was not changed; it does not hide the contents, and on its own it does
+not stop a captured frame from being replayed (sessions do: section 8.2). Dicts are ordered key lists. Because duplicates
+are rejected on both sides, decoding into a hash map is safe.
+
+## 8. FLX3 extension frames
+
+```
+offset  size      field
+0       4         magic: "FLX3" (46 4C 58 33)
+4       1         message_type: 0-255
+5       1         flags: 0x01 DICTIONARY, 0x02 SESSION, 0x04 SIGNED (0xF8 reserved)
+6       4         dictionary id                          (only if DICTIONARY)
+.       4 + 1-10  session id (u32 LE), sequence (varint)  (only if SESSION)
+.       1-10      payload_length: unsigned varint
+.       length    payload (section 4; string references may point into the shared table)
+.       4         CRC-32 of every byte before it
+end     32        HMAC-SHA256(key, every byte before it, CRC included)   (only if SIGNED)
+```
+
+* An `FLX3` frame must set at least one flag (flags = 0 is `MALFORMED`: write `FLX2` instead). A reserved bit is
+  `UNSUPPORTED_FEATURE`. Fields appear in the order shown, only when their flag is set.
+* A decoder configured with a dictionary or key still reads plain `FLX2` frames, except that a key makes signatures
+  required by default (`AUTH_REQUIRED`; Python `require_auth=False` / Rust `FrameOptions::require_auth` relaxes it).
+
+### 8.1 Pre-shared dictionary
+
+A dictionary is an ordered list of unique, valid UTF-8 strings (at most 65,536), agreed on out of band. Its id is the
+first 4 bytes of `SHA-256("FLUXDICT" | varint(count) | (varint(byte length) | UTF-8 bytes) for each string)`.
+With a dictionary, the frame's string table **starts** with the dictionary strings as indices 0..n-1. The encoder writes
+tag 0x09 for any dictionary string from its first use, and new strings get indices from n up, exactly as in section 4. A
+decoder without the matching dictionary rejects the frame with `DICTIONARY_MISMATCH` before parsing the payload.
+Duplicate entries are `INVALID_STRING` when the dictionary is built.
+
+### 8.2 Streaming session
+
+Both ends keep, per direction, a session id (u32), a sequence counter (starts at 0) and a learned string list. The frame's
+string table starts with the dictionary strings (if any) followed by the learned strings. After each frame (encoder after
+writing, decoder after a successful decode, so a rejected frame changes nothing):
+
+1. candidates = the strings this frame added to the table (in table order) whose UTF-8 length is at most `learn_max_len`
+   (default 64);
+2. if learned + candidates would exceed `max_learned` (default 1,024), the learned list is cleared first;
+3. learned += candidates (at most `max_learned` of them); sequence += 1.
+
+The decoder rejects a session frame whose id or sequence differs from its own (`SESSION_MISMATCH`), so replayed,
+dropped and reordered frames are detected. Sessions need an ordered, reliable transport (TCP, WebSocket, a queue with
+ordering); after a loss, both sides call `reset()`. Both sides must use the same `max_learned` and `learn_max_len`.
+
+### 8.3 HMAC-SHA256 signature
+
+The tag is HMAC-SHA256 (RFC 2104 / FIPS 198-1, SHA-256 per FIPS 180-4) with the shared key over every byte of the frame
+before the tag, CRC included. Keys must be non-empty (an empty key is `AUTH_FAILED`). Comparison is constant-time
+in both implementations. The Rust crate carries its own SHA-256/HMAC (`rust/src/hmac.rs`, no crates), checked against
+the FIPS 180-2 examples and all seven RFC 4231 test cases; Python uses the standard library `hmac` module.
+
+### 8.4 Example
+
+```
+"ok" with dictionary ["ok"], signed with key "k", message_type 0
+46 4c 58 33 00 05        "FLX3", type 0, flags = DICTIONARY | SIGNED
+<4 bytes>                dictionary id
+02 09 00                 payload length 2: table[0] = "ok"
+<4 bytes>                CRC-32 of everything above
+<32 bytes>               HMAC-SHA256("k", everything above)
+```
+
+`vectors/golden.json` has exact extension vectors (section "extended"), session streams ("sessions") and 25 invalid
+extension frames.

@@ -1,5 +1,5 @@
 {
-  "format": "FLUX wire format v2 (reads v1)",
+  "format": "FLUX wire format v2 + FLX3 extension header (reads v1)",
   "spec": "docs/WIRE_FORMAT.md",
   "generated_by": "scripts/gen_vectors.py",
   "tagged_form": "flux_protocol/tagged.py",
@@ -63,7 +63,7 @@
     {"name": "empty input", "hex": "", "options": {}, "error": 4, "error_name": "TRUNCATED"},
     {"name": "magic prefix only", "hex": "464c", "options": {}, "error": 4, "error_name": "TRUNCATED"},
     {"name": "not FLUX", "hex": "4a534f4e7b7d", "options": {}, "error": 1, "error_name": "BAD_MAGIC"},
-    {"name": "unknown version FLX3", "hex": "464c58330001004bd07789", "options": {}, "error": 2, "error_name": "UNSUPPORTED_VERSION"},
+    {"name": "unknown version FLX9", "hex": "464c58390001004bd07789", "options": {}, "error": 2, "error_name": "UNSUPPORTED_VERSION"},
     {"name": "magic only", "hex": "464c5832", "options": {}, "error": 4, "error_name": "TRUNCATED"},
     {"name": "no length", "hex": "464c583200", "options": {}, "error": 4, "error_name": "TRUNCATED"},
     {"name": "length varint cut off", "hex": "464c58320080", "options": {}, "error": 4, "error_name": "TRUNCATED"},
@@ -100,7 +100,32 @@
     {"name": "depth 65 (default max_depth=64)", "hex": "464c58320083010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070100358bf9e3", "options": {}, "error": 7, "error_name": "DEPTH_EXCEEDED"},
     {"name": "depth 3 with max_depth=2", "hex": "464c58320009070108010501610700a9826025", "options": {"max_depth": 2}, "error": 7, "error_name": "DEPTH_EXCEEDED"},
     {"name": "depth limit hit before later garbage", "hex": "464c583200830107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701070107010701ffb864fbce", "options": {}, "error": 7, "error_name": "DEPTH_EXCEEDED"},
-    {"name": "strict_types rejects type 200", "hex": "464c5832c80100b317cb16", "options": {"strict_types": true}, "error": 13, "error_name": "UNKNOWN_MESSAGE_TYPE"}
+    {"name": "strict_types rejects type 200", "hex": "464c5832c80100b317cb16", "options": {"strict_types": true}, "error": 13, "error_name": "UNKNOWN_MESSAGE_TYPE"},
+    {"name": "FLX3 reserved flag 0x08", "hex": "464c5833000801003b232f18", "options": {}, "error": 20, "error_name": "UNSUPPORTED_FEATURE"},
+    {"name": "FLX3 reserved flag 0x80 with dictionary flag", "hex": "464c583300819de10b9f0100c526de67", "options": {"dictionary": ["agent_id", "status", "ready", "tool", "args", "query"]}, "error": 20, "error_name": "UNSUPPORTED_FEATURE"},
+    {"name": "FLX3 with no flags (must be written as FLX2)", "hex": "464c58330000010083723c16", "options": {}, "error": 8, "error_name": "MALFORMED"},
+    {"name": "FLX3 cut after the type byte", "hex": "464c583300", "options": {}, "error": 4, "error_name": "TRUNCATED"},
+    {"name": "FLX3 dictionary id cut short", "hex": "464c58330001aabb", "options": {}, "error": 4, "error_name": "TRUNCATED"},
+    {"name": "FLX3 session sequence cut off", "hex": "464c583300020700000080", "options": {"session": {"session_id": 7}}, "error": 4, "error_name": "TRUNCATED"},
+    {"name": "FLX3 session sequence 11 bytes", "hex": "464c5833000207000000ffffffffffffffffffff010100", "options": {"session": {"session_id": 7}}, "error": 8, "error_name": "MALFORMED"},
+    {"name": "dictionary frame, decoder has no dictionary", "hex": "464c583301019de10b9f1f0804090005026131090109020903050673656172636809040801090505017886672562", "options": {}, "error": 16, "error_name": "DICTIONARY_MISMATCH"},
+    {"name": "dictionary frame, decoder has another dictionary", "hex": "464c583301019de10b9f1f0804090005026131090109020903050673656172636809040801090505017886672562", "options": {"dictionary": ["agent_id", "status"]}, "error": 16, "error_name": "DICTIONARY_MISMATCH"},
+    {"name": "dictionary frame with a bad CRC (CRC is checked before context)", "hex": "464c583301019de10b9f1f0804090005026131090109020903050673656172636809040801090505017886672563", "options": {}, "error": 6, "error_name": "CRC_MISMATCH"},
+    {"name": "string ref past the dictionary", "hex": "464c583300019de10b9f0209066b22b750", "options": {"dictionary": ["agent_id", "status", "ready", "tool", "args", "query"]}, "error": 8, "error_name": "MALFORMED"},
+    {"name": "signed frame, no key", "hex": "464c5833020407080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c637", "options": {}, "error": 18, "error_name": "AUTH_FAILED"},
+    {"name": "signed frame, wrong key", "hex": "464c5833020407080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c637", "options": {"key_hex": "6f74686572"}, "error": 18, "error_name": "AUTH_FAILED"},
+    {"name": "signed frame, tag byte flipped", "hex": "464c5833020407080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c6b7", "options": {"key_hex": "666c75782d746573742d6b6579"}, "error": 18, "error_name": "AUTH_FAILED"},
+    {"name": "signed frame, payload byte flipped (signature before CRC)", "hex": "464c5833020407080005026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c637", "options": {"key_hex": "666c75782d746573742d6b6579"}, "error": 18, "error_name": "AUTH_FAILED"},
+    {"name": "signed frame, message type changed", "hex": "464c5833010407080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c637", "options": {"key_hex": "666c75782d746573742d6b6579"}, "error": 18, "error_name": "AUTH_FAILED"},
+    {"name": "signed frame, last tag byte missing", "hex": "464c5833020407080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c6", "options": {"key_hex": "666c75782d746573742d6b6579"}, "error": 4, "error_name": "TRUNCATED"},
+    {"name": "signed flag cleared (tag becomes trailing bytes)", "hex": "464c5833020007080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c637", "options": {"key_hex": "666c75782d746573742d6b6579"}, "error": 5, "error_name": "TRAILING_BYTES"},
+    {"name": "unsigned frame, decoder has a key", "hex": "464c58320207080105026f6b021a38eb1c", "options": {"key_hex": "666c75782d746573742d6b6579"}, "error": 17, "error_name": "AUTH_REQUIRED"},
+    {"name": "unsigned frame, require_auth without key", "hex": "464c58320207080105026f6b021a38eb1c", "options": {"require_auth": true}, "error": 17, "error_name": "AUTH_REQUIRED"},
+    {"name": "session frame, plain decoder", "hex": "464c58330002070000000007050568656c6c6f5b4160bc", "options": {}, "error": 19, "error_name": "SESSION_MISMATCH"},
+    {"name": "session frame, other session id", "hex": "464c58330002070000000007050568656c6c6f5b4160bc", "options": {"session": {"session_id": 8}}, "error": 19, "error_name": "SESSION_MISMATCH"},
+    {"name": "session frame 1 before frame 0", "hex": "464c5833000207000000010805067365636f6e649571644f", "options": {"session": {"session_id": 7}}, "error": 19, "error_name": "SESSION_MISMATCH"},
+    {"name": "plain frame, session decoder", "hex": "464c58320007050568656c6c6f777a0c71", "options": {"session": {"session_id": 7}}, "error": 19, "error_name": "SESSION_MISMATCH"},
+    {"name": "session non-canonical sequence", "hex": "464c583300020700000080000100da4a7914", "options": {"session": {"session_id": 7}}, "error": 8, "error_name": "MALFORMED"}
   ],
   "encode_errors": [
     {"name": "int 2**63", "message_type": 0, "value": 9223372036854775808, "error": 10, "error_name": "INT_OUT_OF_RANGE"},
@@ -108,5 +133,20 @@
     {"name": "int 2**100", "message_type": 0, "value": 1267650600228229401496703205376, "error": 10, "error_name": "INT_OUT_OF_RANGE"},
     {"name": "depth 65", "message_type": 0, "value": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[null]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]], "error": 7, "error_name": "DEPTH_EXCEEDED"},
     {"name": "message type 256", "message_type": 256, "value": null, "error": 14, "error_name": "INVALID_MESSAGE_TYPE"}
+  ],
+  "extended": [
+    {"name": "dictionary: agent message", "message_type": 1, "value": {"dict": [["agent_id", "a1"], ["status", "ready"], ["tool", "search"], ["args", {"dict": [["query", "x"]]}]]}, "dictionary": ["agent_id", "status", "ready", "tool", "args", "query"], "key_hex": null, "hex": "464c583301019de10b9f1f0804090005026131090109020903050673656172636809040801090505017886672562"},
+    {"name": "dictionary: values and new strings", "message_type": 0, "value": ["ready", "new", "new", "status", "fresh"], "dictionary": ["agent_id", "status", "ready", "tool", "args", "query"], "key_hex": null, "hex": "464c583300019de10b9f140705090205036e657709060901050566726573685d3ab5d7"},
+    {"name": "dictionary: empty dictionary", "message_type": 0, "value": "x", "dictionary": [], "key_hex": null, "hex": "464c58330001a23dac2703050178d45b2bbc"},
+    {"name": "dictionary: unicode entries", "message_type": 3, "value": {"dict": [["\u65e5\u672c", "\u00e9"], ["\u00e9", ["\u65e5\u672c"]]]}, "dictionary": ["\u65e5\u672c", "\u00e9"], "key_hex": null, "hex": "464c5833030186e3003e0c080209000901090107010900756ca2d1"},
+    {"name": "signed: small result", "message_type": 2, "value": {"dict": [["ok", true]]}, "dictionary": null, "key_hex": "666c75782d746573742d6b6579", "hex": "464c5833020407080105026f6b0273e10226e75f5cb5ee090d0de6f1ca91b87ccef6ff1d31b085278189c9f33df5e102c637"},
+    {"name": "signed: bytes and floats", "message_type": 0, "value": [{"bytes": "0001"}, {"f64": "3ff8000000000000"}, {"f64": "7ff8000000000000"}], "dictionary": null, "key_hex": "666c75782d746573742d6b6579", "hex": "464c583300041807030602000104000000000000f83f04000000000000f87fbda82f5898dfe54e716bcf6ef7bca73c0cacba62e97142d3a95aaad638755c4f87342664"},
+    {"name": "signed: key longer than the SHA-256 block (hashed first)", "message_type": 1, "value": "call", "dictionary": null, "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60616263", "hex": "464c5833010406050463616c6c0d1faadeb5615b7a8d169f21807fe6ca0b599734b36adf0f14336e0778230d48ed2feb67"},
+    {"name": "signed + dictionary", "message_type": 1, "value": {"dict": [["agent_id", "a1"], ["status", "ready"], ["tool", "search"], ["args", {"dict": [["query", "x"]]}]]}, "dictionary": ["agent_id", "status", "ready", "tool", "args", "query"], "key_hex": "666c75782d746573742d6b6579", "hex": "464c583301059de10b9f1f080409000502613109010902090305067365617263680904080109050501783931760cba27269bd79a659333212dc24484d5eb3b1be4250098fd72f17ab1e456265186"}
+  ],
+  "sessions": [
+    {"name": "session: repeated agent events", "session_id": 7, "dictionary": null, "key_hex": null, "max_learned": 1024, "learn_max_len": 64, "messages": [{"message_type": 3, "value": {"dict": [["agent", "planner-7"], ["status", "running"], ["step", 0]]}, "hex": "464c5833030207000000002d080305056167656e740509706c616e6e65722d370506737461747573050772756e6e696e6705047374657003001b4580c3"}, {"message_type": 3, "value": {"dict": [["agent", "planner-7"], ["status", "running"], ["step", 1]]}, "hex": "464c5833030207000000010e0803090009010902090309040302c34c5116"}, {"message_type": 3, "value": {"dict": [["agent", "planner-7"], ["status", "running"], ["step", 2]]}, "hex": "464c5833030207000000020e0803090009010902090309040304045dfad6"}, {"message_type": 3, "value": {"dict": [["agent", "planner-7"], ["status", "running"], ["step", 3]]}, "hex": "464c5833030207000000030e0803090009010902090309040306b9ad9c96"}]},
+    {"name": "session: dictionary + signed", "session_id": 3735928559, "dictionary": ["agent_id", "status", "ready", "tool", "args", "query"], "key_hex": "666c75782d746573742d6b6579", "max_learned": 1024, "learn_max_len": 64, "messages": [{"message_type": 1, "value": {"dict": [["agent_id", "agent-42"], ["tool", "web_search"], ["args", {"dict": [["query", "q0"]]}]]}, "hex": "464c583301079de10b9fefbeadde00260803090005086167656e742d34320903050a7765625f73656172636809040801090505027130d9577951f744753fbe0814b8d646eb479a286dcf84a4a2377295d1560ef1fd33065dfe37"}, {"message_type": 1, "value": {"dict": [["agent_id", "agent-42"], ["tool", "web_search"], ["args", {"dict": [["query", "q1"]]}]]}, "hex": "464c583301079de10b9fefbeadde011408030900090609030907090408010905050271317460ca49dbdb29f34ce88d9ece603c43b751284decdb22c760df5d3a0a7b624861a880be"}, {"message_type": 1, "value": {"dict": [["agent_id", "agent-42"], ["tool", "web_search"], ["args", {"dict": [["query", "q2"]]}]]}, "hex": "464c583301079de10b9fefbeadde021408030900090609030907090408010905050271328e9cbbe9e01d19c70c19f5b5a9a47a4b0fe9a6a7896c10ef79e52783dcf321a63519e641"}]},
+    {"name": "session: tiny table resets and length filter", "session_id": 1, "dictionary": null, "key_hex": null, "max_learned": 2, "learn_max_len": 4, "messages": [{"message_type": 0, "value": ["ab", "abcdef", "x0", "y0"], "hex": "464c583300020100000000160704050261620506616263646566050278300502793086111242"}, {"message_type": 0, "value": ["ab", "abcdef", "x1", "y1"], "hex": "464c583300020100000001140704090005066162636465660502783105027931b6d862f8"}, {"message_type": 0, "value": ["ab", "abcdef", "x2", "y0"], "hex": "464c5833000201000000021607040502616205066162636465660502783205027930e98ee9e1"}, {"message_type": 0, "value": ["ab", "abcdef", "x3", "y1"], "hex": "464c5833000201000000031407040900050661626364656605027833050279315642f2ac"}, {"message_type": 0, "value": ["ab", "abcdef", "x4", "y0"], "hex": "464c5833000201000000041607040502616205066162636465660502783405027930192994de"}, {"message_type": 0, "value": ["ab", "abcdef", "x5", "y1"], "hex": "464c58330002010000000514070409000506616263646566050278350502793176ed4351"}]}
   ]
 }

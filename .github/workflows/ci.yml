@@ -20,8 +20,9 @@ env:
 
 jobs:
   python:
-    # Pure-stdlib package: ruff, mypy, tests with a coverage floor, golden vectors up to date.
-    # The cross-language tests skip here; the parity and scrawl jobs run them with tools required.
+    # Pure-stdlib package: ruff, mypy, tests (including seeded fuzz and Hypothesis properties) with
+    # a coverage floor, golden vectors up to date. The cross-language and native tests skip here;
+    # the parity and scrawl jobs run them with the Rust binary and shared library required.
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -41,7 +42,7 @@ jobs:
       - name: ruff
         run: ruff check .
       - name: mypy
-        run: mypy flux_protocol scripts scrawl/check_scrawl.py examples/demo.py benchmarks/run_bench.py tests
+        run: mypy flux_protocol scripts scrawl/check_scrawl.py examples/demo.py benchmarks tests
       - name: pytest + coverage (floor 90%)
         run: python -m pytest -q --cov=flux_protocol --cov-branch --cov-report=term-missing --cov-fail-under=90
       - name: Golden vectors are current
@@ -50,9 +51,10 @@ jobs:
         run: |
           python examples/demo.py
           echo '{"a": [1, 2.5, "x"]}' | flux-py encode --hex --type 1 | flux-py inspect --hex
+          echo '{"a": 1}' | flux-py encode --hex --key 6b6579 | flux-py decode --hex --key 6b6579
 
   rust:
-    name: Rust (test, clippy, release build)
+    name: Rust (test + fuzz, clippy, release build)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -65,8 +67,12 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
           cargo --version
-      - name: cargo test
+      - name: cargo test (unit, golden vectors, RFC 4231, seeded fuzz)
         run: cargo test --locked
+      - name: Longer fuzz run (release)
+        env:
+          FLUX_FUZZ_CASES: "20000"
+        run: cargo test --locked --release --test fuzz
       - name: cargo clippy (warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Release build
@@ -74,12 +80,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: flux-rs
-          path: rust/target/release/flux-rs
+          path: |
+            rust/target/release/flux-rs
+            rust/target/release/libflux_protocol.so
           if-no-files-found: error
 
   scrawl:
     # The real rosetta 1.4.0: compile, byte-for-byte decompile/recompile round trip, committed
-    # frames match, and all 388 policy input combinations agree on SCRAWL VM, Python and Rust.
+    # frames match, and all 1576 policy VM runs (frame_gate: all 1296 input combinations) agree with Python and Rust.
     name: SCRAWL (rosetta v1.4.0)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -128,7 +136,16 @@ jobs:
           FLUX_REQUIRE_TOOLS: "1"
           FLUX_RS: ${{ github.workspace }}/bin/flux-rs
         run: python -m pytest -q tests/test_cross_language.py -k parity
+      - name: Native backend (ctypes on the Rust cdylib) against pure Python
+        env:
+          FLUX_NATIVE_LIB: ${{ github.workspace }}/bin/libflux_protocol.so
+          FLUX_FUZZ_CASES: "5000"
+        run: |
+          python -c "from flux_protocol import native; assert native.available(), 'cdylib did not load'"
+          python -m pytest -q tests/test_native.py tests/test_fuzz.py
       - name: Benchmark smoke run (numbers not committed)
+        env:
+          FLUX_NATIVE_LIB: ${{ github.workspace }}/bin/libflux_protocol.so
         run: python benchmarks/run_bench.py --rust bin/flux-rs --min-ms 10 --rounds 3 --out bench-ci.json
       - uses: actions/upload-artifact@v4
         with:

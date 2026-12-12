@@ -9,9 +9,12 @@ import gzip
 import json
 from typing import Any, NamedTuple
 
-from . import codec, policy
-from .codec import DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAYLOAD, Envelope, FluxError
+from . import codec, native, policy
+from .codec import DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAYLOAD, Envelope, FluxDictionary, FluxError
+from .session import FluxSession
 from .types import ErrorCode
+
+BACKENDS = ("auto", "rust", "python")
 
 
 class Route(NamedTuple):
@@ -53,19 +56,43 @@ def _percent_smaller(base: int, other: int) -> float:
 
 
 class FluxClient:
-    """Encode and decode with fixed limits. Defaults: max_depth=64, max_payload=64 MiB."""
+    """Encode and decode with fixed limits. Defaults: max_depth=64, max_payload=64 MiB.
+
+    backend: "auto" uses the Rust core through ctypes when its shared library is available and
+    pure Python otherwise; "rust" requires the library (RuntimeError if missing); "python" never
+    loads it. Every backend produces the same bytes, values and error codes.
+    dictionary / key: every frame is encoded against the pre-shared dictionary and signed with
+    the HMAC-SHA256 key; decoding requires a valid signature when a key is set.
+    """
 
     def __init__(self, *, max_depth: int = DEFAULT_MAX_DEPTH, max_payload: int = DEFAULT_MAX_PAYLOAD,
-                 strict_types: bool = False) -> None:
+                 strict_types: bool = False, backend: str = "auto", dictionary: FluxDictionary | None = None,
+                 key: bytes | None = None, native_library: str | None = None) -> None:
         codec.check_limits(max_depth, max_payload)
+        if backend not in BACKENDS:
+            raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
+        if dictionary is not None and not isinstance(dictionary, FluxDictionary):
+            raise TypeError("dictionary must be a FluxDictionary")
         self.max_depth = max_depth
         self.max_payload = max_payload
         self.strict_types = strict_types
+        self.dictionary = dictionary
+        self.key = None if key is None else codec.check_key(key)
+        self._native = None if backend == "python" else native.native_codec(native_library)
+        if backend == "rust" and self._native is None:
+            raise RuntimeError("the Rust shared library was not found; build it with 'cargo build --release "
+                               "--manifest-path rust/Cargo.toml' or set FLUX_NATIVE_LIB "
+                               f"(looked in: {', '.join(native.candidate_paths())})")
+        self.backend = "python" if self._native is None else "rust"
 
     def encode(self, data: Any, message_type: int | None = None) -> bytes:
         """Encode one value; message_type defaults to GENERIC (0)."""
         kind = 0 if message_type is None else message_type
-        return codec.encode(data, kind, max_depth=self.max_depth, max_payload=self.max_payload)
+        if self._native is not None:
+            return self._native.encode(data, kind, max_depth=self.max_depth, max_payload=self.max_payload,
+                                       dictionary=self.dictionary, key=self.key)
+        return codec.encode(data, kind, max_depth=self.max_depth, max_payload=self.max_payload,
+                            dictionary=self.dictionary, key=self.key)
 
     def decode(self, blob: bytes) -> Any:
         """Decode a frame and return the value."""
@@ -73,8 +100,17 @@ class FluxClient:
 
     def decode_envelope(self, blob: bytes) -> Envelope:
         """Decode a frame and return Envelope(message_type, payload)."""
+        if self._native is not None:
+            return self._native.decode_envelope(blob, max_depth=self.max_depth, max_payload=self.max_payload,
+                                                strict_types=self.strict_types, dictionary=self.dictionary,
+                                                key=self.key)
         return codec.decode_envelope(blob, max_depth=self.max_depth, max_payload=self.max_payload,
-                                     strict_types=self.strict_types)
+                                     strict_types=self.strict_types, dictionary=self.dictionary, key=self.key)
+
+    def session(self, session_id: int, **options: Any) -> FluxSession:
+        """A streaming FluxSession with this client's limits, dictionary and key (pure Python)."""
+        return FluxSession(session_id, dictionary=self.dictionary, key=self.key, max_depth=self.max_depth,
+                           max_payload=self.max_payload, strict_types=self.strict_types, **options)
 
     @staticmethod
     def route(message_type: int) -> Route:

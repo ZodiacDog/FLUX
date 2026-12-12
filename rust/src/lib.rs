@@ -18,15 +18,20 @@
 
 pub mod codec;
 pub mod crc32;
+pub mod ffi;
 pub mod fuzz;
+pub mod hmac;
 pub mod json;
 pub mod policy;
+pub mod session;
+pub mod transcode;
 
 pub use codec::{
-    decode, decode_envelope, decode_envelope_with, encode, encode_with, read_header, Envelope,
-    ErrorCode, FluxError, Header, Limits, Value, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAYLOAD,
-    MAX_DEPTH_LIMIT,
+    decode, decode_envelope, decode_envelope_with, decode_opts, decode_signed, encode, encode_opts,
+    encode_signed, encode_with, read_header, Dictionary, Envelope, ErrorCode, FluxError, FrameOptions,
+    Header, Limits, Value, DEFAULT_MAX_DEPTH, DEFAULT_MAX_PAYLOAD, MAX_DEPTH_LIMIT,
 };
+pub use session::{Session, SessionConfig};
 
 /// Crate version (matches the Python package).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

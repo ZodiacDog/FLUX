@@ -10,14 +10,18 @@ from .codec import (
     INT_MAX,
     INT_MIN,
     Envelope,
+    FluxDictionary,
     FluxError,
     decode,
     decode_envelope,
+    decode_signed,
     encode,
+    encode_signed,
 )
+from .session import FluxSession
 from .types import ErrorCode, MessageType, TypeTag
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __all__ = [
     "DEFAULT_MAX_DEPTH",
     "DEFAULT_MAX_PAYLOAD",
@@ -26,7 +30,9 @@ __all__ = [
     "Envelope",
     "ErrorCode",
     "FluxClient",
+    "FluxDictionary",
     "FluxError",
+    "FluxSession",
     "MessageType",
     "Recommendation",
     "Route",
@@ -34,5 +40,7 @@ __all__ = [
     "__version__",
     "decode",
     "decode_envelope",
+    "decode_signed",
     "encode",
+    "encode_signed",
 ]
