@@ -1,0 +1,126 @@
+# ═══════════════════════════════════════════════════════════════
+# FLUX 2.1 · frame_gate.scrawl - frame admission verdict · SCRAWL (ROSETTA v1.4.0)
+#
+# Inputs: R1 = magic state   (0 FLX1/FLX2/FLX3, 1 not FLUX, 2 unknown version,
+#                              3 FLX3 frame with reserved flag bits)
+#         R2 = length state  (0 exact, 1 truncated, 2 trailing bytes)
+#         R3 = oversize      (1 = declared length above max_payload)
+#         R4 = crc ok        (1 = CRC-32 matches)
+#         R5 = payload state (0 parsed, 1 deeper than max_depth, 2 malformed)
+#         R6 = auth state    (0 verified / not required, 1 signature required
+#                              but frame unsigned, 2 HMAC-SHA256 tag fails)
+#         R7 = context state (0 ok, 1 dictionary mismatch, 2 session mismatch)
+# yields R10 = verdict: 0 accept, 1 BAD_MAGIC, 2 UNSUPPORTED_VERSION,
+#   20 UNSUPPORTED_FEATURE, 3 TOO_LARGE, 4 TRUNCATED, 5 TRAILING_BYTES,
+#   17 AUTH_REQUIRED, 18 AUTH_FAILED, 6 CRC_MISMATCH, 16 DICTIONARY_MISMATCH,
+#   19 SESSION_MISMATCH, 7 DEPTH_EXCEEDED, 8 MALFORMED.
+# The first failing check wins, in that order: the signature is checked
+# before the CRC, so any forged byte is AUTH_FAILED.
+# The codec calls the same policy (flux_protocol/codec.py read_header).
+# This copy sets R1..R7 = 0, 0, 0, 1, 0, 0, 0; it yields [0].
+#
+# Inputs are set by the host as compare-and-swap lines between
+# '# @inputs-begin' and '# @inputs-end' (SCRAWL has no immediate
+# load). scrawl/check_scrawl.py renders that block for every input
+# combination (1296), runs the program on the rosetta 1.4.0 VM and
+# checks the yields against flux_protocol/policy.py and the Rust
+# binary (rust/src/policy.rs, `flux-rs policy-table`).
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovation.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · Apache-2.0
+# https://github.com/ZodiacDog/FLUX
+# ═══════════════════════════════════════════════════════════════
+
+# @policy inputs=R1,R2,R3,R4,R5,R6,R7 output=R10
+
+# @inputs-begin
+R9 = state.compare_and_swap(R4, expected=0, new=1)
+# @inputs-end
+
+state.store(addr=20, R1)
+if R20: goto magic_bad else: goto size
+magic_bad:
+loop R20: goto bad_version
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+yield R10
+halt
+bad_version:
+loop R20: goto bad_feature
+R9 = state.compare_and_swap(R10, expected=0, new=2)
+yield R10
+halt
+bad_feature:
+R9 = state.compare_and_swap(R10, expected=0, new=20)
+yield R10
+halt
+
+size:
+if R3: goto too_large else: goto length
+too_large:
+R9 = state.compare_and_swap(R10, expected=0, new=3)
+yield R10
+halt
+
+length:
+state.store(addr=21, R2)
+if R21: goto length_bad else: goto auth
+length_bad:
+loop R21: goto trailing
+R9 = state.compare_and_swap(R10, expected=0, new=4)
+yield R10
+halt
+trailing:
+R9 = state.compare_and_swap(R10, expected=0, new=5)
+yield R10
+halt
+
+auth:
+state.store(addr=23, R6)
+if R23: goto auth_bad else: goto crc
+auth_bad:
+loop R23: goto auth_failed
+R9 = state.compare_and_swap(R10, expected=0, new=17)
+yield R10
+halt
+auth_failed:
+R9 = state.compare_and_swap(R10, expected=0, new=18)
+yield R10
+halt
+
+crc:
+if R4: goto context else: goto crc_bad
+crc_bad:
+R9 = state.compare_and_swap(R10, expected=0, new=6)
+yield R10
+halt
+
+context:
+state.store(addr=24, R7)
+if R24: goto context_bad else: goto payload
+context_bad:
+loop R24: goto session_bad
+R9 = state.compare_and_swap(R10, expected=0, new=16)
+yield R10
+halt
+session_bad:
+R9 = state.compare_and_swap(R10, expected=0, new=19)
+yield R10
+halt
+
+payload:
+state.store(addr=22, R5)
+if R22: goto payload_bad else: goto accept
+payload_bad:
+loop R22: goto malformed
+R9 = state.compare_and_swap(R10, expected=0, new=7)
+yield R10
+halt
+malformed:
+R9 = state.compare_and_swap(R10, expected=0, new=8)
+yield R10
+halt
+
+accept:
+yield R10
+halt

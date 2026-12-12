@@ -13,3 +13,5 @@ htmlcov/
 .idea/
 .vscode/
 *.swp
+rust/target/
+.hypothesis/

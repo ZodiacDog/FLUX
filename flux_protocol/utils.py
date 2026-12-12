@@ -1,13 +1,18 @@
-"""Helpers for measuring FLUX vs JSON on a list of sample payloads."""
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
+# FLUX: https://github.com/ZodiacDog/FLUX · contributor: Korg (AI assistant)
+"""Helpers for measuring FLUX against JSON on your own sample payloads."""
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from .client import FluxClient
 
 
 def measure(samples: Iterable[Any]) -> list[dict]:
+    """compare_sizes() for each sample plus a round-trip check."""
     client = FluxClient()
     rows = []
     for sample in samples:

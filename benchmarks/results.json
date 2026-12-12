@@ -1,0 +1,576 @@
+{
+  "measured_at": "2026-12-12T19:37:58+00:00",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "cpus": 8,
+    "os": "Linux-6.12.115+-x86_64-with-glibc2.41",
+    "python": "3.13.5",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15) (built from a source tarball)",
+    "flux": "2.1.0",
+    "msgpack": "1.2.4",
+    "cbor2": "6.3.0"
+  },
+  "method": {
+    "min_ms_per_round": 100,
+    "rounds": 7,
+    "statistic": "median ns per call",
+    "gzip": "level 6, mtime=0",
+    "json": "json.dumps(separators=(',', ':'), ensure_ascii=False)",
+    "rust": "timed natively inside flux-rs bench (no Python/FFI overhead)",
+    "native": "Python API on the Rust cdylib via ctypes (json.dumps + FFI + Rust transcoder; decode: Rust -> JSON text -> json.loads)"
+  },
+  "notes": [
+    "rows: in-sample payloads (the policy thresholds were chosen from these)",
+    "recommend_validation: held-out corpus (benchmarks/corpus.py), thresholds not tuned on it"
+  ],
+  "rows": [
+    {
+      "payload": "small function call",
+      "sizes": {
+        "json": 75,
+        "json_gzip": 91,
+        "flux": 80,
+        "flux_gzip": 99,
+        "msgpack": 56,
+        "msgpack_gzip": 77,
+        "cbor": 56,
+        "cbor_gzip": 76
+      },
+      "speed_ns": {
+        "json_encode_ns": 2396.8,
+        "json_decode_ns": 1661.3,
+        "flux_py_encode_ns": 5948.7,
+        "flux_py_decode_ns": 8858.7,
+        "flux_rs_encode_ns": 568.7,
+        "flux_rs_decode_ns": 555.7,
+        "flux_native_encode_ns": 7926.7,
+        "flux_native_decode_ns": 7027.4,
+        "msgpack_encode_ns": 795.9,
+        "msgpack_decode_ns": 510.9,
+        "cbor2_encode_ns": 1606.6,
+        "cbor2_decode_ns": 821.1
+      },
+      "recommend": "json",
+      "smallest_json_or_flux": "json"
+    },
+    {
+      "payload": "agent message, 20 repeats",
+      "sizes": {
+        "json": 337,
+        "json_gzip": 122,
+        "flux": 159,
+        "flux_gzip": 138,
+        "msgpack": 277,
+        "msgpack_gzip": 118,
+        "cbor": 275,
+        "cbor_gzip": 109
+      },
+      "speed_ns": {
+        "json_encode_ns": 3733.9,
+        "json_decode_ns": 2422.4,
+        "flux_py_encode_ns": 11943.7,
+        "flux_py_decode_ns": 15746.9,
+        "flux_rs_encode_ns": 1531.6,
+        "flux_rs_decode_ns": 1345.8,
+        "flux_native_encode_ns": 11250.4,
+        "flux_native_decode_ns": 8715.6,
+        "msgpack_encode_ns": 1218.7,
+        "msgpack_decode_ns": 1150.0,
+        "cbor2_encode_ns": 2913.7,
+        "cbor2_decode_ns": 1953.3
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    },
+    {
+      "payload": "demo agent message",
+      "sizes": {
+        "json": 144,
+        "json_gzip": 122,
+        "flux": 126,
+        "flux_gzip": 134,
+        "msgpack": 116,
+        "msgpack_gzip": 115,
+        "cbor": 116,
+        "cbor_gzip": 109
+      },
+      "speed_ns": {
+        "json_encode_ns": 2634.4,
+        "json_decode_ns": 1783.8,
+        "flux_py_encode_ns": 7219.7,
+        "flux_py_decode_ns": 10329.2,
+        "flux_rs_encode_ns": 1055.3,
+        "flux_rs_decode_ns": 872.2,
+        "flux_native_encode_ns": 8769.8,
+        "flux_native_decode_ns": 7744.1,
+        "msgpack_encode_ns": 837.0,
+        "msgpack_decode_ns": 734.0,
+        "cbor2_encode_ns": 1821.6,
+        "cbor2_decode_ns": 1070.7
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    },
+    {
+      "payload": "50 event records",
+      "sizes": {
+        "json": 1941,
+        "json_gzip": 191,
+        "flux": 732,
+        "flux_gzip": 189,
+        "msgpack": 1303,
+        "msgpack_gzip": 173,
+        "cbor": 1328,
+        "cbor_gzip": 171
+      },
+      "speed_ns": {
+        "json_encode_ns": 18441.9,
+        "json_decode_ns": 14304.6,
+        "flux_py_encode_ns": 74497.7,
+        "flux_py_decode_ns": 120899.0,
+        "flux_rs_encode_ns": 8213.9,
+        "flux_rs_decode_ns": 13832.8,
+        "flux_native_encode_ns": 55791.4,
+        "flux_native_decode_ns": 27646.1,
+        "msgpack_encode_ns": 9752.9,
+        "msgpack_decode_ns": 9233.8,
+        "cbor2_encode_ns": 25117.3,
+        "cbor2_decode_ns": 17474.6
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "flux_gzip"
+    },
+    {
+      "payload": "200 event records",
+      "sizes": {
+        "json": 8891,
+        "json_gzip": 565,
+        "flux": 2974,
+        "flux_gzip": 492,
+        "msgpack": 6275,
+        "msgpack_gzip": 523,
+        "cbor": 6378,
+        "cbor_gzip": 501
+      },
+      "speed_ns": {
+        "json_encode_ns": 68830.6,
+        "json_decode_ns": 56931.7,
+        "flux_py_encode_ns": 301099.6,
+        "flux_py_decode_ns": 529778.2,
+        "flux_rs_encode_ns": 36169.6,
+        "flux_rs_decode_ns": 53353.3,
+        "flux_native_encode_ns": 203449.2,
+        "flux_native_decode_ns": 93164.7,
+        "msgpack_encode_ns": 37550.9,
+        "msgpack_decode_ns": 43737.4,
+        "cbor2_encode_ns": 96455.8,
+        "cbor2_decode_ns": 71619.5
+      },
+      "recommend": "flux_gzip",
+      "smallest_json_or_flux": "flux_gzip"
+    },
+    {
+      "payload": "20 search results (unique text)",
+      "sizes": {
+        "json": 5169,
+        "json_gzip": 762,
+        "flux": 4687,
+        "flux_gzip": 827,
+        "msgpack": 4869,
+        "msgpack_gzip": 812,
+        "cbor": 4892,
+        "cbor_gzip": 793
+      },
+      "speed_ns": {
+        "json_encode_ns": 25432.5,
+        "json_decode_ns": 12172.6,
+        "flux_py_encode_ns": 56778.0,
+        "flux_py_decode_ns": 85896.7,
+        "flux_rs_encode_ns": 15303.3,
+        "flux_rs_decode_ns": 10404.4,
+        "flux_native_encode_ns": 49191.1,
+        "flux_native_decode_ns": 31157.3,
+        "msgpack_encode_ns": 5551.2,
+        "msgpack_decode_ns": 6331.7,
+        "cbor2_encode_ns": 13589.3,
+        "cbor2_decode_ns": 10374.2
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    },
+    {
+      "payload": "256 floats (embedding-like)",
+      "sizes": {
+        "json": 2401,
+        "json_gzip": 1028,
+        "flux": 2318,
+        "flux_gzip": 2128,
+        "msgpack": 2307,
+        "msgpack_gzip": 2123,
+        "cbor": 2307,
+        "cbor_gzip": 2126
+      },
+      "speed_ns": {
+        "json_encode_ns": 56260.3,
+        "json_decode_ns": 22175.6,
+        "flux_py_encode_ns": 42463.8,
+        "flux_py_decode_ns": 87033.6,
+        "flux_rs_encode_ns": 2579.3,
+        "flux_rs_decode_ns": 4632.4,
+        "flux_native_encode_ns": 86043.1,
+        "flux_native_decode_ns": 48864.8,
+        "msgpack_encode_ns": 5052.7,
+        "msgpack_decode_ns": 4162.8,
+        "cbor2_encode_ns": 17411.2,
+        "cbor2_decode_ns": 7495.1
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    }
+  ],
+  "agent_stream": {
+    "messages": 300,
+    "dictionary_strings": 21,
+    "rows": {
+      "json": {
+        "total_bytes": 31739,
+        "mean_bytes": 105.8,
+        "encode_ns_per_message": 2520.7,
+        "stateful": false
+      },
+      "json_gzip_per_message": {
+        "total_bytes": 31897,
+        "mean_bytes": 106.3,
+        "encode_ns_per_message": 11383.0,
+        "stateful": false
+      },
+      "deflate_zdict_per_message": {
+        "total_bytes": 14424,
+        "mean_bytes": 48.1,
+        "encode_ns_per_message": 8251.5,
+        "stateful": false
+      },
+      "deflate_stream_sync_flush": {
+        "total_bytes": 5289,
+        "mean_bytes": 17.6,
+        "encode_ns_per_message": 5649.5,
+        "stateful": true
+      },
+      "flux": {
+        "total_bytes": 31554,
+        "mean_bytes": 105.2,
+        "encode_ns_per_message": 6752.1,
+        "stateful": false
+      },
+      "flux_dictionary": {
+        "total_bytes": 16554,
+        "mean_bytes": 55.2,
+        "encode_ns_per_message": 5392.3,
+        "stateful": false
+      },
+      "flux_session": {
+        "total_bytes": 15327,
+        "mean_bytes": 51.1,
+        "encode_ns_per_message": 5546.8,
+        "stateful": true
+      },
+      "flux_session_dictionary": {
+        "total_bytes": 16390,
+        "mean_bytes": 54.6,
+        "encode_ns_per_message": 5645.3,
+        "stateful": true
+      }
+    }
+  },
+  "recommend_validation": {
+    "payloads": 28,
+    "hits": 21,
+    "hit_rate": 0.75,
+    "bytes_vs_oracle_pct": 1.31,
+    "worst_overhead_pct": 15.3,
+    "misses": [
+      {
+        "payload": "tool call: web search",
+        "picked": "json",
+        "smallest": "json_gzip",
+        "picked_bytes": 123,
+        "smallest_bytes": 121,
+        "overhead_pct": 1.7
+      },
+      {
+        "payload": "tool result: short",
+        "picked": "json",
+        "smallest": "json_gzip",
+        "picked_bytes": 125,
+        "smallest_bytes": 120,
+        "overhead_pct": 4.2
+      },
+      {
+        "payload": "retrieval: 40 chunks",
+        "picked": "flux_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 1505,
+        "smallest_bytes": 1305,
+        "overhead_pct": 15.3
+      },
+      {
+        "payload": "memory dump: 150 facts",
+        "picked": "flux_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 564,
+        "smallest_bytes": 544,
+        "overhead_pct": 3.7
+      },
+      {
+        "payload": "error report",
+        "picked": "json",
+        "smallest": "flux",
+        "picked_bytes": 117,
+        "smallest_bytes": 112,
+        "overhead_pct": 4.5
+      },
+      {
+        "payload": "binary: thumbnail attachment",
+        "picked": "flux_gzip",
+        "smallest": "flux",
+        "picked_bytes": 681,
+        "smallest_bytes": 658,
+        "overhead_pct": 3.5
+      },
+      {
+        "payload": "binary: audio chunk",
+        "picked": "flux_gzip",
+        "smallest": "flux",
+        "picked_bytes": 3266,
+        "smallest_bytes": 3243,
+        "overhead_pct": 0.7
+      }
+    ],
+    "rows": [
+      {
+        "payload": "heartbeat",
+        "picked": "json",
+        "smallest": "json",
+        "picked_bytes": 55,
+        "smallest_bytes": 55,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "ack",
+        "picked": "json",
+        "smallest": "json",
+        "picked_bytes": 29,
+        "smallest_bytes": 29,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "tool call: web search",
+        "picked": "json",
+        "smallest": "json_gzip",
+        "picked_bytes": 123,
+        "smallest_bytes": 121,
+        "overhead_pct": 1.7
+      },
+      {
+        "payload": "tool call: file write",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 319,
+        "smallest_bytes": 319,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "tool result: short",
+        "picked": "json",
+        "smallest": "json_gzip",
+        "picked_bytes": 125,
+        "smallest_bytes": 120,
+        "overhead_pct": 4.2
+      },
+      {
+        "payload": "chat completion request",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 608,
+        "smallest_bytes": 608,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "chat completion response",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 508,
+        "smallest_bytes": 508,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "streaming delta",
+        "picked": "json",
+        "smallest": "json",
+        "picked_bytes": 54,
+        "smallest_bytes": 54,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "planner to executor",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 151,
+        "smallest_bytes": 151,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "retrieval: 8 chunks",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 744,
+        "smallest_bytes": 744,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "retrieval: 40 chunks",
+        "picked": "flux_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 1505,
+        "smallest_bytes": 1305,
+        "overhead_pct": 15.3
+      },
+      {
+        "payload": "log batch: 30 lines",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 354,
+        "smallest_bytes": 354,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "log batch: 400 lines",
+        "picked": "flux_gzip",
+        "smallest": "flux_gzip",
+        "picked_bytes": 2359,
+        "smallest_bytes": 2359,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "telemetry: 120 samples",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 499,
+        "smallest_bytes": 499,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "telemetry: 1500 ints",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 3140,
+        "smallest_bytes": 3140,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "embedding: 64 dims",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 231,
+        "smallest_bytes": 231,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "embedding batch: 8 x 384",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 1920,
+        "smallest_bytes": 1920,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "memory write",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 206,
+        "smallest_bytes": 206,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "memory dump: 150 facts",
+        "picked": "flux_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 564,
+        "smallest_bytes": 544,
+        "overhead_pct": 3.7
+      },
+      {
+        "payload": "error report",
+        "picked": "json",
+        "smallest": "flux",
+        "picked_bytes": 117,
+        "smallest_bytes": 112,
+        "overhead_pct": 4.5
+      },
+      {
+        "payload": "unicode chat",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 181,
+        "smallest_bytes": 181,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "config snapshot",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 142,
+        "smallest_bytes": 142,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "job queue: 600 jobs",
+        "picked": "flux_gzip",
+        "smallest": "flux_gzip",
+        "picked_bytes": 1360,
+        "smallest_bytes": 1360,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "sparse table: 80 rows",
+        "picked": "json_gzip",
+        "smallest": "json_gzip",
+        "picked_bytes": 259,
+        "smallest_bytes": 259,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "binary: thumbnail attachment",
+        "picked": "flux_gzip",
+        "smallest": "flux",
+        "picked_bytes": 681,
+        "smallest_bytes": 658,
+        "overhead_pct": 3.5
+      },
+      {
+        "payload": "binary: audio chunk",
+        "picked": "flux_gzip",
+        "smallest": "flux",
+        "picked_bytes": 3266,
+        "smallest_bytes": 3243,
+        "overhead_pct": 0.7
+      },
+      {
+        "payload": "binary: tiny signature",
+        "picked": "flux",
+        "smallest": "flux",
+        "picked_bytes": 97,
+        "smallest_bytes": 97,
+        "overhead_pct": 0.0
+      },
+      {
+        "payload": "binary: hashes batch",
+        "picked": "flux_gzip",
+        "smallest": "flux_gzip",
+        "picked_bytes": 1930,
+        "smallest_bytes": 1930,
+        "overhead_pct": 0.0
+      }
+    ]
+  }
+}
