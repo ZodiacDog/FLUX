@@ -1,0 +1,68 @@
+# ═══════════════════════════════════════════════════════════════
+# FLUX 2.0 · message_router.scrawl - envelope routing · SCRAWL (ROSETTA v1.4.0)
+#
+# Inputs: R1 = message type byte (0-255)
+# yields R10 = route (0 generic, 1 call, 2 result, 3 event, 4 unhandled),
+#        R11 = reply expected (1 for FUNCTION_CALL),
+#        R12 = known type (1 for 0-3).
+# FluxClient.route() and strict_types decoding use the same policy.
+# This copy sets R1 = 1; it yields [1, 1, 1].
+#
+# Inputs are set by the host as compare-and-swap lines between
+# '# @inputs-begin' and '# @inputs-end' (SCRAWL has no immediate
+# load). scrawl/check_scrawl.py renders that block for every input
+# combination, runs the program on the rosetta 1.4.0 VM and checks
+# the yields against flux_protocol/policy.py and the Rust binary
+# (rust/src/policy.rs, `flux-rs policy-table`).
+#
+# Author: Michael L. McKnight (ML) · ML Innovations Research Lab
+# Contact: ml.innovation.research.lab@gmail.com · Pheba, Mississippi
+# Contributor: Korg (AI assistant, Grok Bot) · Apache-2.0
+# https://github.com/ZodiacDog/FLUX
+# ═══════════════════════════════════════════════════════════════
+
+# @policy inputs=R1 output=R10,R11,R12
+
+# @inputs-begin
+R9 = state.compare_and_swap(R1, expected=0, new=1)
+# @inputs-end
+
+state.store(addr=20, R1)
+if R20: goto t1 else: goto generic
+t1:
+loop R20: goto t2
+R9 = state.compare_and_swap(R10, expected=0, new=1)
+R9 = state.compare_and_swap(R11, expected=0, new=1)
+R9 = state.compare_and_swap(R12, expected=0, new=1)
+yield R10
+yield R11
+yield R12
+halt
+t2:
+loop R20: goto t3
+R9 = state.compare_and_swap(R10, expected=0, new=2)
+R9 = state.compare_and_swap(R12, expected=0, new=1)
+yield R10
+yield R11
+yield R12
+halt
+t3:
+loop R20: goto unhandled
+R9 = state.compare_and_swap(R10, expected=0, new=3)
+R9 = state.compare_and_swap(R12, expected=0, new=1)
+yield R10
+yield R11
+yield R12
+halt
+unhandled:
+R9 = state.compare_and_swap(R10, expected=0, new=4)
+yield R10
+yield R11
+yield R12
+halt
+generic:
+R9 = state.compare_and_swap(R12, expected=0, new=1)
+yield R10
+yield R11
+yield R12
+halt

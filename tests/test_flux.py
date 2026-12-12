@@ -1,4 +1,8 @@
-import json
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2025-2026 Michael L. McKnight (ML), ML Innovations Research Lab
+# FLUX: https://github.com/ZodiacDog/FLUX · contributor: Korg (AI assistant)
+"""Original 0.2 round-trip tests (kept to prove the API stayed backwards compatible)."""
+
 import unittest
 
 from flux_protocol import FluxClient, FluxError, MessageType, decode, encode
@@ -7,27 +11,8 @@ from flux_protocol import FluxClient, FluxError, MessageType, decode, encode
 class TestRoundTrip(unittest.TestCase):
     def test_scalars_and_containers(self):
         samples = [
-            None,
-            True,
-            False,
-            0,
-            1,
-            -1,
-            127,
-            128,
-            -128,
-            2**32,
-            -2**31,
-            3.14159,
-            "",
-            "hello",
-            "日本語",
-            b"",
-            b"\x00\xff",
-            [],
-            [1, "a", None],
-            {},
-            {"a": 1, "b": [True, False], "c": {"d": "e"}},
+            None, True, False, 0, 1, -1, 127, 128, -128, 2**32, -(2**31), 3.14159, "", "hello",
+            "日本語", b"", b"\x00\xff", [], [1, "a", None], {}, {"a": 1, "b": [True, False], "c": {"d": "e"}},
         ]
         for sample in samples:
             with self.subTest(sample=sample):
@@ -62,9 +47,8 @@ class TestRoundTrip(unittest.TestCase):
 
     def test_compare_sizes_keys(self):
         stats = FluxClient().compare_sizes({"function": "process_batch"})
-        self.assertIn("json_bytes", stats)
-        self.assertIn("flux_bytes", stats)
-        self.assertIn("reduction_percent", stats)
+        for key in ("json_bytes", "flux_bytes", "reduction_percent", "json_gzip_bytes", "flux_gzip_bytes"):
+            self.assertIn(key, stats)
         self.assertIsInstance(stats["reduction_percent"], float)
 
 

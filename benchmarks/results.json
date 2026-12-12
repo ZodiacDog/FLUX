@@ -1,0 +1,213 @@
+{
+  "measured_at": "2026-12-12T18:47:26+00:00",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor",
+    "cpus": 8,
+    "os": "Linux-6.12.115+-x86_64-with-glibc2.41",
+    "python": "3.13.5",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15) (built from a source tarball)",
+    "flux": "2.0.0",
+    "msgpack": "1.2.4",
+    "cbor2": "6.3.0"
+  },
+  "method": {
+    "min_ms_per_round": 100,
+    "rounds": 7,
+    "statistic": "median ns per call",
+    "gzip": "level 6, mtime=0",
+    "json": "json.dumps(separators=(',', ':'), ensure_ascii=False)",
+    "rust": "timed natively inside flux-rs bench (no Python/FFI overhead)"
+  },
+  "notes": [],
+  "rows": [
+    {
+      "payload": "small function call",
+      "sizes": {
+        "json": 75,
+        "json_gzip": 91,
+        "flux": 80,
+        "flux_gzip": 99,
+        "msgpack": 56,
+        "msgpack_gzip": 77,
+        "cbor": 56,
+        "cbor_gzip": 76
+      },
+      "speed_ns": {
+        "json_encode_ns": 2423.6,
+        "json_decode_ns": 1655.2,
+        "flux_py_encode_ns": 6157.6,
+        "flux_py_decode_ns": 7828.6,
+        "flux_rs_encode_ns": 513.2,
+        "flux_rs_decode_ns": 565.3,
+        "msgpack_encode_ns": 802.2,
+        "msgpack_decode_ns": 512.0,
+        "cbor2_encode_ns": 1616.6,
+        "cbor2_decode_ns": 791.1
+      },
+      "recommend": "json",
+      "smallest_json_or_flux": "json"
+    },
+    {
+      "payload": "agent message, 20 repeats",
+      "sizes": {
+        "json": 337,
+        "json_gzip": 122,
+        "flux": 159,
+        "flux_gzip": 138,
+        "msgpack": 277,
+        "msgpack_gzip": 118,
+        "cbor": 275,
+        "cbor_gzip": 109
+      },
+      "speed_ns": {
+        "json_encode_ns": 3601.0,
+        "json_decode_ns": 2449.8,
+        "flux_py_encode_ns": 11050.3,
+        "flux_py_decode_ns": 13667.6,
+        "flux_rs_encode_ns": 1383.2,
+        "flux_rs_decode_ns": 1366.7,
+        "msgpack_encode_ns": 1244.1,
+        "msgpack_decode_ns": 1114.4,
+        "cbor2_encode_ns": 2911.4,
+        "cbor2_decode_ns": 1979.4
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    },
+    {
+      "payload": "demo agent message",
+      "sizes": {
+        "json": 144,
+        "json_gzip": 122,
+        "flux": 126,
+        "flux_gzip": 134,
+        "msgpack": 116,
+        "msgpack_gzip": 115,
+        "cbor": 116,
+        "cbor_gzip": 109
+      },
+      "speed_ns": {
+        "json_encode_ns": 2644.6,
+        "json_decode_ns": 1751.7,
+        "flux_py_encode_ns": 7574.3,
+        "flux_py_decode_ns": 9129.1,
+        "flux_rs_encode_ns": 966.5,
+        "flux_rs_decode_ns": 883.5,
+        "msgpack_encode_ns": 834.1,
+        "msgpack_decode_ns": 696.2,
+        "cbor2_encode_ns": 1831.5,
+        "cbor2_decode_ns": 1058.9
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    },
+    {
+      "payload": "50 event records",
+      "sizes": {
+        "json": 1941,
+        "json_gzip": 191,
+        "flux": 732,
+        "flux_gzip": 189,
+        "msgpack": 1303,
+        "msgpack_gzip": 173,
+        "cbor": 1328,
+        "cbor_gzip": 171
+      },
+      "speed_ns": {
+        "json_encode_ns": 18913.0,
+        "json_decode_ns": 14108.5,
+        "flux_py_encode_ns": 77271.4,
+        "flux_py_decode_ns": 114479.3,
+        "flux_rs_encode_ns": 8166.0,
+        "flux_rs_decode_ns": 13713.2,
+        "msgpack_encode_ns": 9747.0,
+        "msgpack_decode_ns": 9932.0,
+        "cbor2_encode_ns": 24908.5,
+        "cbor2_decode_ns": 17498.5
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "flux_gzip"
+    },
+    {
+      "payload": "200 event records",
+      "sizes": {
+        "json": 8891,
+        "json_gzip": 565,
+        "flux": 2974,
+        "flux_gzip": 492,
+        "msgpack": 6275,
+        "msgpack_gzip": 523,
+        "cbor": 6378,
+        "cbor_gzip": 501
+      },
+      "speed_ns": {
+        "json_encode_ns": 70373.8,
+        "json_decode_ns": 54996.8,
+        "flux_py_encode_ns": 312656.5,
+        "flux_py_decode_ns": 510791.6,
+        "flux_rs_encode_ns": 35109.2,
+        "flux_rs_decode_ns": 53150.5,
+        "msgpack_encode_ns": 38030.4,
+        "msgpack_decode_ns": 44816.9,
+        "cbor2_encode_ns": 96488.7,
+        "cbor2_decode_ns": 72386.4
+      },
+      "recommend": "flux_gzip",
+      "smallest_json_or_flux": "flux_gzip"
+    },
+    {
+      "payload": "20 search results (unique text)",
+      "sizes": {
+        "json": 5169,
+        "json_gzip": 762,
+        "flux": 4687,
+        "flux_gzip": 827,
+        "msgpack": 4869,
+        "msgpack_gzip": 812,
+        "cbor": 4892,
+        "cbor_gzip": 793
+      },
+      "speed_ns": {
+        "json_encode_ns": 25650.5,
+        "json_decode_ns": 12227.1,
+        "flux_py_encode_ns": 56651.8,
+        "flux_py_decode_ns": 84058.8,
+        "flux_rs_encode_ns": 15168.9,
+        "flux_rs_decode_ns": 10472.6,
+        "msgpack_encode_ns": 5484.3,
+        "msgpack_decode_ns": 6532.8,
+        "cbor2_encode_ns": 13692.6,
+        "cbor2_decode_ns": 10538.5
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    },
+    {
+      "payload": "256 floats (embedding-like)",
+      "sizes": {
+        "json": 2401,
+        "json_gzip": 1028,
+        "flux": 2318,
+        "flux_gzip": 2128,
+        "msgpack": 2307,
+        "msgpack_gzip": 2123,
+        "cbor": 2307,
+        "cbor_gzip": 2126
+      },
+      "speed_ns": {
+        "json_encode_ns": 56512.6,
+        "json_decode_ns": 22328.5,
+        "flux_py_encode_ns": 41947.1,
+        "flux_py_decode_ns": 87579.1,
+        "flux_rs_encode_ns": 2517.3,
+        "flux_rs_decode_ns": 4758.7,
+        "msgpack_encode_ns": 5029.1,
+        "msgpack_decode_ns": 4298.1,
+        "cbor2_encode_ns": 17423.5,
+        "cbor2_decode_ns": 7615.8
+      },
+      "recommend": "json_gzip",
+      "smallest_json_or_flux": "json_gzip"
+    }
+  ]
+}
