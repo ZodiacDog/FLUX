@@ -246,4 +246,4 @@ implementations, and the 2.1 extensions (native bindings, dictionary, sessions, 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 **M. L. McKnight**, ML Innovations Research Lab, Pheba, Mississippi.
-Email: [ml.innovation.research.lab@gmail.com](mailto:ml.innovation.research.lab@gmail.com)
+Email: [ml.innovations.research.lab@gmail.com](mailto:ml.innovations.research.lab@gmail.com)

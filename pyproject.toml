@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["serialization", "binary", "json", "agents", "hmac", "protocol", "rust", "scrawl"]
 license = {text = "Apache-2.0"}
 authors = [
-  { name = "Michael L. McKnight", email = "ml.innovation.research.lab@gmail.com" },
+  { name = "Michael L. McKnight", email = "ml.innovations.research.lab@gmail.com" },
 ]
 requires-python = ">=3.10"
 dependencies = []
